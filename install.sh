@@ -211,26 +211,29 @@ if [ -z "${SPECIFIED_VERSION}" ] && [ "$YES_ALL" != "true" ] && [ -e /dev/tty ];
   esac
 fi
 
-# Component selection (all / plugin only / desktop-GUI only).
+# Component selection. SHARED-CORE: движок+mihomo+юнит всегда в APP_DIR; плагин
+# (Game Mode) и GUI (Desktop Mode) — независимые морды поверх. Доустановка одной
+# НЕ сносит другую (GUI-морда через позитивный маркер .gui-enabled в deploy-desktop).
 APP_DIR="${HOME}/.local/share/geekcom-clash"
-export GCC_WITH_GUI=1
-DESKTOP_ONLY=false
+INSTALL_PLUGIN_FACE=true             # ставить ли плагин-морду (homebrew/plugins)
 DESKTOP_SRC="${PLUGIN_DIR}"          # откуда deploy-desktop берёт бинари
-DESKTOP_MIHOMO=""                    # пусто = дефолт deploy-desktop ($PLUGIN_DIR/bin/mihomo)
-MIHOMO_BIN_DIR="${PLUGIN_DIR}/bin"   # куда класть mihomo
+unset GCC_WITH_GUI                   # не задано → deploy-desktop читает маркер (морда как есть)
 
 function set_component() {
   case "$1" in
     plugin)
-      echo "  -> Только плагин Decky"; export GCC_WITH_GUI=0 ;;
+      echo "  -> Только плагин Decky"
+      ;;  # плагин-морда вкл; GUI оставляем как есть (доустановка аддитивна)
     desktop)
-      echo "  -> Только десктоп-GUI (standalone)"
-      DESKTOP_ONLY=true; WITHOUT_RESTART=true
-      DESKTOP_SRC="${TEMP_DIR}/${PACKAGE}"     # бинари из распакованного зипа (без homebrew/plugins)
-      DESKTOP_MIHOMO="${APP_DIR}/mihomo"
-      MIHOMO_BIN_DIR="${APP_DIR}" ;;
+      echo "  -> Десктоп-GUI"
+      INSTALL_PLUGIN_FACE=false                 # плагин-морду не трогаем (и не сносим)
+      DESKTOP_SRC="${TEMP_DIR}/${PACKAGE}"      # бинари из распакованного зипа
+      export GCC_WITH_GUI=1
+      ;;
     *)
-      echo "  -> Всё" ;;
+      echo "  -> Всё"
+      export GCC_WITH_GUI=1
+      ;;
   esac
 }
 
@@ -241,7 +244,7 @@ elif [ "$YES_ALL" != "true" ] && [ -e /dev/tty ]; then
   echo "Install components / Что установить:"
   echo "  1) Всё — плагин Decky (Game Mode) + десктоп-GUI (default)"
   echo "  2) Только плагин Decky (Game Mode)"
-  echo "  3) Только десктоп-GUI (Desktop Mode, без плагина)"
+  echo "  3) Только десктоп-GUI (Desktop Mode)"
   read -p "Choose [1/2/3]: " COMP < /dev/tty || COMP=""
   case "$COMP" in
     2) set_component plugin ;;
@@ -282,19 +285,17 @@ if prompt_continue $WITHOUT_PLUGIN; then
   DL_DEST="${TEMP_DIR}/${PACKAGE}.zip"
   wget -O "${DL_DEST}" "${RELEASE_URL}"
   unzip -oq "${DL_DEST}" -d "${TEMP_DIR}"
-  if [ "$DESKTOP_ONLY" != "true" ]; then
+  if [ "$INSTALL_PLUGIN_FACE" = "true" ]; then
     $SUDO rm -rf "${PLUGIN_DIR}"
     $SUDO mv "${TEMP_DIR}/${PACKAGE}" "${PLUGIN_DIR}"
   fi
-  # desktop-only: оставляем распакованным в ${TEMP_DIR}/${PACKAGE} (DESKTOP_SRC)
+  # desktop-only: плагин-морду не ставим, бинари берём из ${TEMP_DIR}/${PACKAGE} (DESKTOP_SRC)
 fi
 
 echo "Installing Binaries ..."
 if prompt_continue $WITHOUT_BINARY; then
-  BIN_DIR="${MIHOMO_BIN_DIR}"
-  # desktop-only: mihomo в APP_DIR (user-owned, без sudo), иначе в plugin/bin (root)
-  if [ "$DESKTOP_ONLY" = "true" ]; then BSUDO=""; else BSUDO="$SUDO"; fi
-  $BSUDO mkdir -p "${BIN_DIR}"
+  BIN_DIR="${APP_DIR}"   # SHARED-CORE: mihomo всегда в APP_DIR (user-owned, без sudo)
+  mkdir -p "${BIN_DIR}"
 	echo "Installing Mihomo ..."
 
   RELEASE=$(curl -s "${API_BASE_URL}/repos/MetaCubeX/mihomo/releases/latest")
@@ -316,9 +317,9 @@ if prompt_continue $WITHOUT_BINARY; then
   INSTALL_DEST="${BIN_DIR}/mihomo"
   wget -O "${DL_DEST}" "${RELEASE_URL}"
 	gzip -d "${DL_DEST}"
-  $BSUDO rm -f "${INSTALL_DEST}"
-  $BSUDO mv "${TEMP_DIR}/mihomo" "${INSTALL_DEST}"
-	$BSUDO chmod +x "${INSTALL_DEST}"
+  rm -f "${INSTALL_DEST}"
+  mv "${TEMP_DIR}/mihomo" "${INSTALL_DEST}"
+	chmod +x "${INSTALL_DEST}"
 fi
 
 echo "Installing Geo Files ..."
@@ -385,11 +386,12 @@ if prompt_continue $WITHOUT_DESKTOP; then
   DEPLOY="${DESKTOP_SRC}/desktop/deploy-desktop.sh"
   if [ -f "$DEPLOY" ]; then
     VER=$(grep '"version"' "${DESKTOP_SRC}/package.json" 2>/dev/null | head -1 | cut -d'"' -f4)
+    # GCC_WITH_GUI наследуется из export (для all/desktop=1; для plugin не задан →
+    # deploy-desktop читает маркер .gui-enabled и сохраняет текущее состояние GUI).
     GCC_USER="$(id -un)" GCC_PLUGIN_DIR="${DESKTOP_SRC}" GCC_VERSION="${VER}" \
-      GCC_WITH_GUI="${GCC_WITH_GUI}" ${DESKTOP_MIHOMO:+GCC_MIHOMO="${DESKTOP_MIHOMO}"} \
       bash "$DEPLOY" || echo "  desktop deploy failed (non-fatal)"
-    if [ "$GCC_WITH_GUI" = "1" ]; then
-      echo "  Готово: ярлык «Geekcom Clash» на рабочем столе и в меню приложений."
+    if [ -f "${APP_DIR}/geekcom-clash-gui-launch" ]; then
+      echo "  Готово: десктоп-GUI — ярлык «Geekcom Clash» на рабочем столе и в меню."
     else
       echo "  Готово: движок развёрнут (без десктоп-GUI)."
     fi
@@ -400,7 +402,11 @@ fi
 
 echo "Installation complete."
 echo
-echo "Restarting Decky Loader ..."
-if prompt_continue $WITHOUT_RESTART; then
-  $SUDO systemctl restart plugin_loader.service
+# Рестарт Decky нужен только если ставили/обновляли плагин-морду (Game Mode).
+# Для «только GUI» (desktop) плагин не трогали → Decky дёргать незачем.
+if [ "$INSTALL_PLUGIN_FACE" = "true" ]; then
+  echo "Restarting Decky Loader ..."
+  if prompt_continue $WITHOUT_RESTART; then
+    $SUDO systemctl restart plugin_loader.service
+  fi
 fi
