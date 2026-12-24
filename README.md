@@ -3,24 +3,21 @@
 
   # Geekcom Clash
 
-  **VPN-клиент для Steam Deck на базе Clash/Mihomo.**
-  Управление в игровом режиме (плагин Decky) и на рабочем столе (свой TUI).
+  **VPN для Steam Deck на ядре Mihomo.**
+  Панель в игровом режиме и окно на рабочем столе.
 </div>
 
-![Geekcom Clash — плагин](./assets/promo-plugin.png)
-
-Лёгкий клиент Clash/Mihomo, заточенный под РФ/СНГ: полностью на русском,
-системный VPN, удобное управление и в игре, и на десктопе.
+![Geekcom Clash на рабочем столе](./assets/window.png)
 
 ## Возможности
 
-- 🇷🇺 Полностью на русском — плагин, десктопный TUI и страница импорта
-- 🌐 Системный VPN (TUN): игры, обновления SteamOS, Flathub, Decky — через туннель, даже когда их режут
-- 🔀 Три режима маршрутизации: **Rule** / **Global** / **Direct**
-- 📲 Импорт подписки с телефона (веб-страница по ссылке/QR)
-- 🛡️ DNS поверх DoH (Cloudflare / Google / Quad9) — устойчиво к DPI
-- 🖥️ Десктопный TUI: вкл/выкл, выбор сервера, тёмная/светлая темы — мышью/тачем
-- ⚡ Установка и обновление одной командой
+- Плагин и окно работают вместе: подписки, сервер и маршруты у них общие
+- VPN для всей системы: игры, обновления SteamOS, Flathub, Decky
+- Маршруты: **Правила**, **Всё через VPN**, **Напрямую**
+- Несколько подписок, у каждой свой список серверов
+- Подписку можно добавить с телефона
+- Русский и английский язык
+- Установка и обновление одной командой
 
 ## Установка
 
@@ -34,16 +31,14 @@ curl -L https://gdt.geekcom.org/clash | bash
 
 ### 🎮 Игровой режим (плагин Decky)
 
-![Инструкция — игровой режим](./docs/usage-gaming.png)
+![Инструкция: игровой режим](./docs/usage-gaming.png)
 
-### 🖥️ Рабочий стол (TUI)
+### 🖥️ Рабочий стол
 
-![Инструкция — рабочий стол](./docs/usage-desktop.png)
+![Инструкция: рабочий стол](./docs/usage-desktop.png)
 
-![Две темы, два состояния](./assets/promo-tui.png)
-
-Если коротко: добавь подписку (ссылкой или с телефона) → выбери сервер → включи.
-**Веб-панель** (дашборд) нужна для детальной статистики и переключения нод.
+После самого первого включения дайте VPN около минуты: он скачивает списки сайтов
+для режима «Правила». Дальше они хранятся на Деке.
 
 ### Полезные команды
 
@@ -69,14 +64,13 @@ pnpm install
 pnpm build   # → dist/index.js
 ```
 
-Бэкенд — Python (`main.py` + `py_modules/`), фронт — React/TS (`src/`) на `@decky/ui`,
-десктопный TUI — Go (`tui/geekcom-clash-tui/`). Кастомизация форка собрана в
-[`src/branding.ts`](./src/branding.ts) и [`defaults/override.yaml`](./defaults/override.yaml).
+Бэкенд: Python (`main.py` + `py_modules/`), панель: React/TS (`src/`) на `@decky/ui`,
+движок и окно: Go (`desktop/`).
 
 ## Происхождение и лицензия
 
-Форк [chenx-dust/DeckyClash](https://github.com/chenx-dust/DeckyClash), допиленный под
-РФ/СНГ: русская локализация, принудительный роутинг системных сервисов через VPN,
-десктопный TUI, RU-DNS поверх DoH. Ядро — [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo).
+Форк [chenx-dust/DeckyClash](https://github.com/chenx-dust/DeckyClash).
+Ядро: [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo).
+Шрифт: [Nunito](https://github.com/googlefonts/nunito), SIL Open Font License.
 
 Лицензия: **BSD-3-Clause** (см. [LICENSE](./LICENSE)).
