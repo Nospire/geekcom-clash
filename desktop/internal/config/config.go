@@ -1,11 +1,10 @@
-// Package config читает общий config.json (top-level схема, унифицированная в
-// 1.2.3 — плагин и десктоп используют один слой). Пока read-only: движок-каркас
-// только генерит running_config. Мутации (add-sub/set-node) с round-trip
-// сохранением неизвестных ключей придут на следующем шаге.
+// Package config is the one config.json shared by the Decky plugin, the desktop
+// window and the service.
 package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 
 	"geekcom-clash/internal/paths"
@@ -36,107 +35,79 @@ func Defaults() Config {
 	}
 }
 
-// RegisterSub добавляет подписку в config.json round-trip-безопасно: грузим
-// весь файл как map (сохраняя чужие ключи плагина — log_level, timeout и пр.),
-// дописываем подписку и, если current пуст, делаем её текущей.
-func RegisterSub(name, url string) error {
+// change reads the whole file, applies fn and swaps the file in one step, so that
+// keys only the plugin knows survive and nobody ever reads half a file.
+// shortcut: no lock between the plugin and the window, add one if both ever write at once.
+func change(fn func(raw map[string]any)) error {
 	raw := map[string]any{}
-	if data, err := os.ReadFile(paths.ConfigJSON()); err == nil {
-		_ = json.Unmarshal(data, &raw)
-	}
-	subs, _ := raw["subscriptions"].(map[string]any)
-	if subs == nil {
-		subs = map[string]any{}
-	}
-	subs[name] = url
-	raw["subscriptions"] = subs
-	if cur, _ := raw["current"].(string); cur == "" {
-		raw["current"] = name
-	}
-	data, err := json.MarshalIndent(raw, "", "  ")
-	if err != nil {
+	data, err := os.ReadFile(paths.ConfigJSON())
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	// 0644 ОБЯЗАТЕЛЬНО: плагин пишет от root, а дек-юзер (TUI/ctl, юнит
-	// ExecStartPre=regen) должен МОЧЬ ПРОЧИТАТЬ config.json. Запись дек-юзера
-	// идёт через rename в его каталоге — работает поверх любого владельца.
-	tmp := paths.ConfigJSON() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, paths.ConfigJSON())
-}
-
-// Set — записать произвольный ключ в config.json (round-trip-безопасно).
-// Для настроек: autostart / enhanced_mode / allow_remote_access и т.п.
-func Set(key string, value any) error {
-	raw := map[string]any{}
-	if data, err := os.ReadFile(paths.ConfigJSON()); err == nil {
-		_ = json.Unmarshal(data, &raw)
-	}
-	raw[key] = value
-	data, err := json.MarshalIndent(raw, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := paths.ConfigJSON() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, paths.ConfigJSON())
-}
-
-// RemoveSub — удалить подписку (из config.json + yaml-файл). Если удаляем
-// текущую — current переключается на любую оставшуюся (или пусто).
-func RemoveSub(name string) error {
-	raw := map[string]any{}
-	if data, err := os.ReadFile(paths.ConfigJSON()); err == nil {
-		_ = json.Unmarshal(data, &raw)
-	}
-	subs, _ := raw["subscriptions"].(map[string]any)
-	if subs != nil {
-		delete(subs, name)
-	}
-	raw["subscriptions"] = subs
-	if cur, _ := raw["current"].(string); cur == name {
-		next := ""
-		for k := range subs {
-			next = k
-			break
+	if len(data) > 0 {
+		// Never write over a file that could not be read: it holds the subscriptions.
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return fmt.Errorf("config.json: %w", err)
 		}
-		raw["current"] = next
 	}
-	data, err := json.MarshalIndent(raw, "", "  ")
+	fn(raw)
+	data, err = json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(paths.DataDir(), 0o755); err != nil {
+		return err
+	}
+	// 0644: the plugin writes as root, the service reads as the user.
 	tmp := paths.ConfigJSON() + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, paths.ConfigJSON()); err != nil {
+	return os.Rename(tmp, paths.ConfigJSON())
+}
+
+// Set stores one setting.
+func Set(key string, value any) error {
+	return change(func(raw map[string]any) { raw[key] = value })
+}
+
+// SetCurrent switches the active subscription.
+func SetCurrent(name string) error { return Set("current", name) }
+
+// RegisterSub adds a subscription; the first one becomes the active one.
+func RegisterSub(name, url string) error {
+	return change(func(raw map[string]any) {
+		subs, _ := raw["subscriptions"].(map[string]any)
+		if subs == nil {
+			subs = map[string]any{}
+		}
+		subs[name] = url
+		raw["subscriptions"] = subs
+		if cur, _ := raw["current"].(string); cur == "" {
+			raw["current"] = name
+		}
+	})
+}
+
+// RemoveSub deletes a subscription and its file. If it was the active one, any
+// other takes its place.
+func RemoveSub(name string) error {
+	err := change(func(raw map[string]any) {
+		subs, _ := raw["subscriptions"].(map[string]any)
+		delete(subs, name)
+		if cur, _ := raw["current"].(string); cur == name {
+			raw["current"] = nil
+			for k := range subs {
+				raw["current"] = k
+				break
+			}
+		}
+	})
+	if err != nil {
 		return err
 	}
 	os.Remove(paths.SubPath(name))
 	return nil
-}
-
-// SetCurrent — сменить активную подписку (round-trip-безопасно).
-func SetCurrent(name string) error {
-	raw := map[string]any{}
-	if data, err := os.ReadFile(paths.ConfigJSON()); err == nil {
-		_ = json.Unmarshal(data, &raw)
-	}
-	raw["current"] = name
-	data, err := json.MarshalIndent(raw, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := paths.ConfigJSON() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, paths.ConfigJSON())
 }
 
 // Load читает config.json из канонического каталога. Отсутствие файла — не

@@ -8,7 +8,10 @@ export enum ResourceType {
   CORE = "core",
 }
 
+export type ClashMode = "rule" | "global" | "direct";
+
 export interface Config {
+  mode: ClashMode,
   status: boolean,
   current: string | null,
   secret: string,

@@ -16,7 +16,8 @@ from decky import logger
 from metadata import CORE_REPO, PACKAGE_REPO
 import utils
 from utils import ProgressCallback
-import config
+
+MIRROR = "https://gdt.geekcom.org/dl"
 
 def remove_no_fail(path: str):
     try:
@@ -44,11 +45,6 @@ def recursive_chown(path: str, user: str | int, group: str | int) -> None:
         shutil.chown(dirpath, user, group)
         for filename in filenames:
             shutil.chown(os.path.join(dirpath, filename), user, group)
-
-def ensure_bin_dir() -> None:
-    bin_dir = os.path.join(decky.DECKY_PLUGIN_DIR, "bin")
-    if not os.path.exists(bin_dir):
-        os.mkdir(bin_dir)
 
 def ensure_dashboard_dir() -> None:
     dashboard_dir = dashboard.DASHBOARD_DIR
@@ -91,17 +87,6 @@ async def upgrade_plugin(version: str) -> None:
         # add write perms to directory
         await asyncio.to_thread(recursive_chmod, plugin_dir, stat.S_IWUSR)
 
-        # backup binaries
-        binaries_dir = os.path.join(plugin_dir, "bin")
-        backup_binaries_dir = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "bin_backup")
-        if os.path.exists(binaries_dir):
-            logger.debug(f"backing up to {backup_binaries_dir}")
-            os.makedirs(backup_binaries_dir, exist_ok=True)
-            await asyncio.to_thread(shutil.copytree,
-                                    binaries_dir,
-                                    backup_binaries_dir,
-                                    dirs_exist_ok=True)
-
         # remove old plugin
         await asyncio.to_thread(shutil.rmtree, plugin_dir)
 
@@ -116,16 +101,6 @@ async def upgrade_plugin(version: str) -> None:
                                     plugin_dir,
                                     dirs_exist_ok=True)
 
-        # recover old binaries
-        if os.path.exists(backup_binaries_dir):
-            logger.debug(f"recovering old binaries")
-            await asyncio.to_thread(shutil.copytree,
-                                    backup_binaries_dir,
-                                    binaries_dir,
-                                    dirs_exist_ok=True)
-            await asyncio.to_thread(shutil.rmtree, backup_binaries_dir)
-        
-        await asyncio.to_thread(recursive_chmod, binaries_dir, stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         await asyncio.to_thread(recursive_chown, decky.DECKY_PLUGIN_DIR, decky.DECKY_USER, decky.DECKY_USER)
 
         # cleanup downloaded files
@@ -139,24 +114,18 @@ async def upgrade_core(version: str) -> None:
     logger.info("upgrade_core: upgrading")
     downloaded_filepath = await download_resourse(ResourceType.CORE, version)
     core_path = core.CoreController.CORE_PATH
+    new_path = core_path + ".new"
 
-    if os.path.exists(downloaded_filepath):
-        ensure_bin_dir()
-        logger.debug(f"removing old core from {core_path}")
-        # remove core plugin
-        remove_no_fail(core_path)
-
-        logger.debug(f"extracting core to {core_path}")
-        def _impl():
-            with gzip.open(downloaded_filepath, "rb") as f, open(core_path, "wb") as d:
-                    d.write(f.read())
-        await asyncio.to_thread(_impl)
-        os.chmod(core_path, 0o755)
-        shutil.chown(core_path, decky.DECKY_USER, decky.DECKY_USER)
-        # cleanup downloaded files
-        remove_no_fail(downloaded_filepath)
-
-        logger.info("upgrade_core: complete")
+    def _impl():
+        with gzip.open(downloaded_filepath, "rb") as f, open(new_path, "wb") as d:
+            shutil.copyfileobj(f, d)
+        os.chmod(new_path, 0o755)
+        shutil.chown(new_path, decky.DECKY_USER, decky.DECKY_USER)
+        # In one step: a download cut short must not leave the VPN without a core.
+        os.replace(new_path, core_path)
+    await asyncio.to_thread(_impl)
+    remove_no_fail(downloaded_filepath)
+    logger.info("upgrade_core: complete")
 
 _FUNC_MAP: Dict[ResourceType, Callable[[str], Coroutine[Any, Any, None]]] = {
     ResourceType.PLUGIN: upgrade_plugin,
@@ -175,7 +144,12 @@ async def download_resourse(res: ResourceType, version: str) -> str:
     def emitter(percent: int) -> Awaitable:
         return decky.emit(event, percent)
 
-    return await utils.download_with_progress(url, name, emitter)
+    try:
+        # Our mirror first, like install.sh: GitHub downloads are throttled in Russia.
+        return await utils.download_with_progress(url.replace("https://github.com", MIRROR), name, emitter)
+    except Exception as e:
+        logger.warning(f"download_resourse: mirror failed with {e}, trying GitHub")
+        return await utils.download_with_progress(url, name, emitter)
 
 _upgrade_tasks: Dict[ResourceType, asyncio.Task] = {}
 async def upgrade(res: ResourceType, version: str) -> None:
@@ -217,9 +191,17 @@ async def get_latest_version(res: ResourceType, timeout: float, debounce_time: f
         if time.time() - last_time <= debounce_time:
             return last_query
 
-    json_data = await utils.get_url_to_json(
-        get_latest_release_url(_REPO_MAP[res]),
-        timeout=timeout)
+    for attempt in range(3):
+        try:
+            json_data = await utils.get_url_to_json(
+                get_latest_release_url(_REPO_MAP[res]),
+                timeout=timeout)
+            break
+        except Exception:
+            # The first requests to GitHub are often cut off on Russian networks.
+            if attempt == 2:
+                raise
+            await asyncio.sleep(1)
 
     tag = json_data.get("tag_name")
 
@@ -300,7 +282,6 @@ async def download_dashboards():
         logger.error(f"download_dashboards: error {e}")
 
 def initialize_plugin() -> None:
-    recursive_chmod(os.path.join(decky.DECKY_PLUGIN_DIR, "bin"), 0o755)
     data_path = os.path.join(decky.DECKY_PLUGIN_DIR, "data")
     if os.path.exists(data_path):
         shutil.copytree(data_path, decky.DECKY_PLUGIN_RUNTIME_DIR, dirs_exist_ok=True)

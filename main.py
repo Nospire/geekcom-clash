@@ -10,8 +10,7 @@ import shutil
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.request
 
-import config
-from core import CoreController
+from core import CORE_DIR, CoreController, clean_env
 import dashboard
 import decky
 from decky import logger
@@ -22,12 +21,6 @@ import upgrade
 from metadata import PACKAGE_NAME
 from settings import SettingsManager
 import utils
-
-# Имена внедряемых групп (см. override.yaml). GEEKCOM-VPN — select (на неё
-# ссылаются правила), GEEKCOM-AUTO — пункт «Авто (быстрейшая)» внутри неё.
-FORCE_GROUP = "GEEKCOM-VPN"
-AUTO_NODE = "GEEKCOM-AUTO"
-
 
 def _parse_version(v: str) -> Optional[Tuple[int, ...]]:
     """'v1.2.3' -> (1, 2, 3). None, если распарсить не удалось."""
@@ -47,10 +40,31 @@ def _is_newer(latest: str, current: str) -> bool:
     return latest != current
 
 
+class SharedSettings(SettingsManager):
+    """config.json is shared with the desktop window, so it is read again on every
+    access: a copy kept in memory would hide the changes made there and then
+    write over them."""
+
+    def getSetting(self, key, default=None):
+        self.read()
+        return super().getSetting(key, default)
+
+    def setSetting(self, key, value):
+        self.read()
+        return super().setSetting(key, value)
+
+    def commit(self):
+        # One step, so that the engine never reads half a file.
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, self.path)
+
+
 class Plugin:
     # Asyncio-compatible long-running code, executed in a task when the plugin is loaded
     async def _main(self):
-        self.settings = SettingsManager(
+        self.settings = SharedSettings(
             name="config", settings_directory=decky.DECKY_PLUGIN_SETTINGS_DIR
         )
         logger.info(f"starting {PACKAGE_NAME} ...")
@@ -67,13 +81,13 @@ class Plugin:
         self._set_default("subscriptions", {})
         self._set_default("secret", utils.rand_thing())
         self._set_default("override_dns", True)
-        self._set_default("enhanced_mode", config.EnhancedMode.FakeIP.value)
+        self._set_default("enhanced_mode", "fake-ip")
         self._set_default("controller_port", 9090)
         self._set_default("external_port", 50581)
         self._set_default("allow_remote_access", False)
         self._set_default("autostart", False)
+        self._set_default("mode", "rule")
         self._set_default("timeout", 15.0)
-        self._set_default("user_agent_override", "")
         self._set_default("debounce_time", 10.0)
         self._set_default("disable_verify", False)
         self._set_default("external_run_bg", False)
@@ -160,20 +174,6 @@ class Plugin:
         if self.core.is_running:
             await self.core.stop()
 
-    def generate_config(self):
-        return config.generate_config(
-            subscription.get_path(self._get("current")),
-            CoreController.CONFIG_PATH,
-            self._get("secret"),
-            self._get("override_dns"),
-            config.EnhancedMode(self._get("enhanced_mode")),
-            self._get("controller_port"),
-            self._get("allow_remote_access"),
-            str(dashboard.DASHBOARD_DIR),
-            self._get("dashboard", True),
-            self._get("skip_steam_download"),
-        )
-
     async def get_core_status(self) -> bool:
         is_running = self.core.is_running
         logger.debug(f"get_core_status: {is_running}")
@@ -185,12 +185,6 @@ class Plugin:
             script = os.path.join(decky.DECKY_PLUGIN_DIR, "desktop", "deploy-desktop.sh")
             if not os.path.exists(script):
                 return
-            import pwd
-            user = os.environ.get("DECKY_USER", "deck")
-            try:
-                home = pwd.getpwnam(user).pw_dir
-            except KeyError:
-                home = f"/home/{user}"
             # Версию берём из package.json (её бампит CI), а НЕ из
             # DECKY_PLUGIN_VERSION: после оффлайн-mv Decky может держать в реестре
             # старую версию → стамп ложно совпадёт и автодеплой пропустится.
@@ -199,14 +193,14 @@ class Plugin:
                     version = str(json.load(pf).get("version") or decky.DECKY_PLUGIN_VERSION)
             except Exception:
                 version = str(decky.DECKY_PLUGIN_VERSION)
-            stamp = os.path.join(home, ".local", "share", "geekcom-clash", ".deployed-version")
+            stamp = os.path.join(CORE_DIR, ".deployed-version")
             try:
                 with open(stamp) as f:
                     if f.read().strip() == version:
                         return  # уже развёрнуто этой версии
             except Exception:
                 pass
-            logger.info(f"deploy-desktop: deploying for {user} ({version})")
+            logger.info(f"deploy-desktop: deploying for {decky.DECKY_USER} ({version})")
             # ВАЖНО: asyncio-спавн в decky-рантайме ненадёжен (логируется, но не
             # выполняется), поэтому запускаем blocking subprocess.run в треде через
             # run_in_executor. bash зовём напрямую (deploy-desktop.sh отрабатывает
@@ -217,7 +211,7 @@ class Plugin:
             env.pop("LD_LIBRARY_PATH", None)
             env.pop("LD_PRELOAD", None)
             env["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
-            env["GCC_USER"] = user
+            env["GCC_USER"] = decky.DECKY_USER
             env["GCC_PLUGIN_DIR"] = decky.DECKY_PLUGIN_DIR
             env["GCC_VERSION"] = version
             loop = asyncio.get_event_loop()
@@ -232,165 +226,58 @@ class Plugin:
             logger.error(f"deploy_desktop failed: {e}")
 
     async def set_core_status(self, status: bool) -> Tuple[bool, Optional[str]]:
-        gobin = self._engine_bin()
         try:
-            if status:
-                # NIGHTLY: запуск через Go-движок (ensureCaps + systemctl start;
-                # конфиг генерит ExecStartPre юнита = ctl regen → тоже Go).
-                # Заодно чиним дыру: cap-самохил после апдейта mihomo на пути
-                # плагина (раньше был только в TUI).
-                if gobin:
-                    await self._run_engine(gobin, "start")
-                else:
-                    await self.core.start()
-                await self._apply_node_selection()
-            else:
-                if gobin:
-                    await self._run_engine(gobin, "stop")
-                else:
-                    await self.core.stop()
+            await self._run_engine("start" if status else "stop")
         except Exception as e:
             logger.error(f"set_core_status: failed with {e}")
-            logger.debug(f"stack trace: {utils.get_traceback(e)}")
             return False, str(e)
         return True, None
 
     async def restart_core(self) -> None:
-        # Перезапуск единой службы: ExecStartPre пере-генерит конфиг по текущим
-        # настройкам (плагин и TUI используют один geekcom-clash.service).
-        logger.debug("restarting core (unit) ...")
-        await self.core.restart()
-        await self._apply_node_selection()
-
-    # --- Выбор ноды (группа GEEKCOM-VPN) ------------------------------------
-    def _controller_request(self, method: str, path: str, body: Optional[dict] = None) -> dict:
-        """Запрос к external-controller mihomo (localhost). Блокирующий —
-        вызывать через run_in_executor из async-кода."""
-        port = self._get("controller_port")
-        secret = self._get("secret")
-        data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}{path}",
-            data=data,
-            method=method,
-            headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            raw = resp.read()
-            return json.loads(raw) if raw else {}
+        # The unit builds the config again and applies the saved server and mode.
+        await self._run_engine("restart")
 
     async def get_nodes(self) -> Dict[str, Any]:
-        """Ноды группы GEEKCOM-VPN + текущий выбор. Работает и до включения VPN
-        (имена нод из yaml текущей подписки), и после (живой API с пингами)."""
-        saved = self._get("current_node", True) or AUTO_NODE
-        if self.core.is_running:
-            try:
-                loop = asyncio.get_event_loop()
-                g = await loop.run_in_executor(
-                    None, lambda: self._controller_request("GET", f"/proxies/{FORCE_GROUP}"))
-                return {"members": g.get("all", []), "current": g.get("now", saved), "running": True}
-            except Exception as e:
-                logger.debug(f"get_nodes: api failed {e}")
-        members = [AUTO_NODE]
-        current_sub = self._get("current", True)
-        if current_sub:
-            try:
-                from ruamel.yaml import YAML
-                with open(subscription.get_path(current_sub)) as f:
-                    doc = YAML().load(f)
-                members += [p.get("name") for p in (doc.get("proxies") or []) if p.get("name")]
-            except Exception as e:
-                logger.debug(f"get_nodes: parse failed {e}")
-        return {"members": members, "current": saved, "running": False}
+        """Servers and the current choice, with the VPN on or off."""
+        try:
+            g = json.loads((await self._run_engine("servers")).stdout)
+        except Exception as e:
+            logger.error(f"get_nodes: {e}")
+            return {"members": [], "current": None}
+        return {"members": g["all"], "current": g["now"]}
 
     async def set_node(self, name: str) -> bool:
-        """Зафиксировать ноду: сохранить в настройках (предвыбор) и, если ядро
-        запущено, применить через API сразу."""
+        """Remember the server and, with the VPN on, switch to it at once."""
         self.settings.setSetting("current_node", name)
-        if self.core.is_running:
-            try:
-                loop = asyncio.get_event_loop()
-                await loop.run_in_executor(
-                    None, lambda: self._controller_request("PUT", f"/proxies/{FORCE_GROUP}", {"name": name}))
-            except Exception as e:
-                logger.error(f"set_node: api failed {e}")
-                return False
-        return True
+        return await self._apply_saved()
 
-    async def _apply_node_selection(self) -> None:
-        """Применить сохранённый выбор ноды после старта (предвыбор «до
-        включения»). Ждём готовности контроллера несколько секунд."""
-        node = self._get("current_node", True)
-        if not node:
-            return
-        loop = asyncio.get_event_loop()
-        for _ in range(15):
-            try:
-                await loop.run_in_executor(
-                    None, lambda: self._controller_request("PUT", f"/proxies/{FORCE_GROUP}", {"name": node}))
-                logger.info(f"applied saved node selection: {node}")
-                return
-            except Exception:
-                await asyncio.sleep(0.4)
-        logger.warning(f"_apply_node_selection: controller not ready, skipped {node}")
-
-    def _engine_bin(self) -> Optional[str]:
-        """Путь к Go-движку (geekcom-clash). None, если не задеплоен."""
-        import pwd
-        user = os.environ.get("DECKY_USER", "deck")
+    async def _apply_saved(self) -> bool:
+        if not self.core.is_running:
+            return True
         try:
-            home = pwd.getpwnam(user).pw_dir
-        except KeyError:
-            home = f"/home/{user}"
-        gobin = os.path.join(home, ".local", "share", "geekcom-clash", "geekcom-clash")
-        return gobin if os.path.exists(gobin) else None
-
-    def _engine_argv(self, gobin: str, *args: str) -> list:
-        """Команда запуска движка ОТ ИМЕНИ дек-юзера (плагин — root). Через
-        runuser: тогда systemctl --user работает, файлы создаются дек-овнед,
-        а setcap-wrapper берёт NOPASSWD дека. env-переменные движка передаём
-        внутрь (runuser сбрасывает окружение)."""
-        user = os.environ.get("DECKY_USER", "deck")
-        # SHARED-CORE: mihomo лежит рядом с движком в APP_DIR (~/.local/share/
-        # geekcom-clash), общий для плагина и GUI — НЕ в plugin/bin.
-        pairs = [
-            f"GEEKCOM_CLASH_DIR={decky.DECKY_PLUGIN_SETTINGS_DIR}",
-            f"GEEKCOM_CLASH_MIHOMO={os.path.join(os.path.dirname(gobin), 'mihomo')}",
-            f"GEEKCOM_CLASH_RESOURCE_DIR={decky.DECKY_PLUGIN_RUNTIME_DIR}",
-        ]
-        return ["runuser", "-u", user, "--", "env", *pairs, gobin, *args]
-
-    def _engine_base_env(self) -> dict:
-        """Чистое окружение для subprocess: decky инжектит LD_* (ломает bash/
-        runuser), убираем."""
-        env = dict(os.environ)
-        env.pop("LD_LIBRARY_PATH", None)
-        env.pop("LD_PRELOAD", None)
-        env["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
-        return env
-
-    async def _run_engine(self, gobin: str, *args: str) -> subprocess.CompletedProcess:
-        """Запустить движок (как дек-юзер); бросить при ненулевом коде."""
-        loop = asyncio.get_event_loop()
-        r = await loop.run_in_executor(None, functools.partial(
-            subprocess.run, self._engine_argv(gobin, *args), env=self._engine_base_env(),
-            capture_output=True, text=True, timeout=60))
-        if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout or "").strip() or f"engine {args[0]} rc={r.returncode}")
-        return r
-
-    async def get_engine_version(self) -> str:
-        """Версия Go-движка. Пусто, если бинаря нет (релиз без движка) — тогда
-        строка в About не показывается."""
-        gobin = self._engine_bin()
-        if not gobin:
-            return ""
-        try:
-            r = await self._run_engine(gobin, "version")
-            return r.stdout.strip()
+            await self._run_engine("apply-saved")
+            return True
         except Exception as e:
-            logger.error(f"get_engine_version: {e}")
-            return ""
+            logger.error(f"apply_saved: {e}")
+            return False
+
+    def _engine_path(self) -> str:
+        return os.path.join(CORE_DIR, "geekcom-clash")
+
+    async def _run_engine(self, *args: str) -> subprocess.CompletedProcess:
+        """Run the shared engine as the user: then systemctl --user works and the
+        files it makes belong to them."""
+        env = ["env",
+               f"GEEKCOM_CLASH_DIR={decky.DECKY_PLUGIN_SETTINGS_DIR}",
+               f"GEEKCOM_CLASH_MIHOMO={CoreController.CORE_PATH}",
+               f"GEEKCOM_CLASH_RESOURCE_DIR={decky.DECKY_PLUGIN_RUNTIME_DIR}"]
+        r = await asyncio.to_thread(
+            subprocess.run,
+            ["runuser", "-u", decky.DECKY_USER, "--", *env, self._engine_path(), *args],
+            env=clean_env(decky.DECKY_USER), capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip() or f"engine {args[0]} rc={r.returncode}")
+        return r
 
     async def kill_core(self) -> bool:
         return CoreController.kill(self._get("timeout"))
@@ -404,6 +291,7 @@ class Plugin:
             "enhanced_mode": self._get("enhanced_mode"),
             "allow_remote_access": self._get("allow_remote_access"),
             "autostart": self._get("autostart"),
+            "mode": self._get("mode"),
             "dashboard": self._get("dashboard", True),
             "controller_port": self._get("controller_port"),
             "skip_steam_download": self._get("skip_steam_download"),
@@ -434,6 +322,10 @@ class Plugin:
             return
         self.settings.setSetting(key, value)
         logger.debug(f"set_config_value: {key} => {value}")
+        if key == "autostart":
+            await self._run_engine("sync-autostart")
+        elif key == "mode":
+            await self._apply_saved()
 
     async def upgrade(self, res: str, version: str) -> Tuple[bool, Optional[str]]:
         if res not in upgrade.RESOURCE_TYPE_VALUES:
@@ -442,6 +334,8 @@ class Plugin:
         res_type = upgrade.ResourceType(res)
         try:
             await upgrade.upgrade(res_type, version)
+            if res_type == upgrade.ResourceType.CORE and self.core.is_running:
+                await self.restart_core()
         except Exception as e:
             logger.error(f"upgrade: failed with {e}")
             logger.debug(f"stack trace: {utils.get_traceback(e)}")
@@ -504,8 +398,6 @@ class Plugin:
         return dashboard_list
 
     async def get_subscription_list(self) -> Dict[str, str]:
-        # Перечитываем с диска: подписку могли добавить из десктопного TUI.
-        self._reload_settings()
         subs: subscription.SubscriptionDict = self.settings.getSetting("subscriptions")
         logger.debug(f"get_subscription_list: {subs}")
         return subs
@@ -519,46 +411,20 @@ class Plugin:
         if subs[name].startswith("local://"):
             logger.error(f"update_subscription: {name} is local subscription")
             return False, "local subscription"
-        result = await subscription.update_sub(
-            name,
-            subs[name],
-            self._get("timeout"),
-            self._get("user_agent_override"),
-        )
-        if result is None:
-            if self.core.is_running and name == self._get("current"):
-                await self.restart_core()
-            return True, None
-        else:
-            return False, result
+        try:
+            await self._run_engine("update-sub", name)
+        except Exception as e:
+            logger.error(f"update_subscription: {e}")
+            return False, str(e)
+        if self.core.is_running and name == self._get("current"):
+            await self.restart_core()
+        return True, None
 
     async def update_all_subscriptions(self) -> None:
         subs: subscription.SubscriptionDict = self.settings.getSetting("subscriptions")
-        current = self._get("current", True)
-        remote_subs = [(name, url) for name, url in subs.items() if not url.startswith("local://")]
-        if len(remote_subs) == 0:
-            return
-
-        results = await asyncio.gather(*[
-            subscription.update_sub(
-                name,
-                url,
-                self._get("timeout"),
-                self._get("user_agent_override"),
-            )
-            for name, url in remote_subs
-        ])
-
-        current_updated = False
-        for (name, _), error in zip(remote_subs, results):
-            if error is not None:
-                logger.error(f"update_all_subscriptions: failed to update {name}: {error}")
-                continue
-            if name == current:
-                current_updated = True
-
-        if self.core.is_running and current_updated:
-            await self.restart_core()
+        for name, url in subs.items():
+            if not url.startswith("local://"):
+                await self.update_subscription(name)
 
     async def duplicate_subscription(self, name: str) -> None:
         subs: subscription.SubscriptionDict = self.settings.getSetting("subscriptions")
@@ -595,46 +461,19 @@ class Plugin:
             logger.error(f"edit_subscription: {name} not found")
 
     async def download_subscription(self, url: str) -> Tuple[bool, Optional[str]]:
-        self._reload_settings()
-        gobin = self._engine_bin()
-        if gobin:
-            # NIGHTLY: добавление подписки делает Go-движок (парс/скачивание/
-            # валидация/сохранение/регистрация в config.json).
-            try:
-                r = await self._run_engine(gobin, "add-sub", url)
-                data = json.loads((r.stdout or "").strip().splitlines()[-1])
-            except Exception as e:
-                logger.error(f"download_subscription (engine): {e}")
-                return False, str(e)
-            self._reload_settings()  # Go сам записал подписку в config.json
-            self._last_no_rules = bool(data.get("no_rules"))
-            if data.get("ok"):
-                name = data["result"][0]
-                await decky.emit("sub_update", name)
-                return True, None
+        try:
+            r = await self._run_engine("add-sub", url)
+            data = json.loads(r.stdout.strip().splitlines()[-1])
+        except Exception as e:
+            logger.error(f"download_subscription: {e}")
+            return False, str(e)
+        self._last_no_rules = bool(data.get("no_rules"))
+        if not data.get("ok"):
             return False, str(data.get("result"))
-
-        # fallback: Python-движок (релиз без Go-бинаря)
-        subs: subscription.SubscriptionDict = self.settings.getSetting("subscriptions")
-        ok, data = subscription.download_sub(
-            url,
-            subs,
-            self._get("timeout"),
-            self._get("user_agent_override"),
-        )
-        if ok:
-            name, url = data
-            subs[name] = url
-            self.settings.setSetting("subscriptions", subs)
-            if self.settings.getSetting("current") is None:
-                self.settings.setSetting("current", name)
-            await decky.emit("sub_update", name)
-            return True, None
-        else:
-            return False, data # type: ignore
+        await decky.emit("sub_update", data["result"][0])
+        return True, None
 
     async def import_subscription_file(self, file_name: str, file_bytes: bytes) -> Tuple[bool, Optional[str]]:
-        self._reload_settings()
         subs: subscription.SubscriptionDict = self.settings.getSetting("subscriptions")
         ok, data = subscription.import_sub(file_name, file_bytes, subs)
         if ok:
@@ -650,7 +489,6 @@ class Plugin:
 
     async def remove_subscription(self, name: str) -> None:
         logger.info(f"removing subscription: {name}")
-        self._reload_settings()
         subs: subscription.SubscriptionDict = self.settings.getSetting("subscriptions")
         if name in subs:
             subs.pop(name)
@@ -665,7 +503,6 @@ class Plugin:
 
     async def set_current(self, name: str) -> bool:
         logger.debug(f"setting current to: {name}")
-        self._reload_settings()
         if name in self.settings.getSetting("subscriptions"):
             self.settings.setSetting("current", name)
             return True
@@ -673,7 +510,6 @@ class Plugin:
             return False
 
     async def reorder_subscriptions(self, names: List[str]) -> None:
-        self._reload_settings()
         subs: subscription.SubscriptionDict = self.settings.getSetting("subscriptions")
         logger.debug(f"reorder_subscriptions: current: {subs.keys()} target: {names}")
         if set(names) != set(subs.keys()):
@@ -744,18 +580,7 @@ class Plugin:
         for key in ("current", "dashboard"):
             if not self.settings.getSetting(key) and nested.get(key):
                 self.settings.setSetting(key, nested[key])
-        # удаляем осиротевший блок и форсим запись через setSetting подписок
-        self.settings.settings.pop("settings", None)
         self.settings.setSetting("subscriptions", merged)
+        self.settings.settings.pop("settings", None)
+        self.settings.commit()
         logger.info("migrated legacy nested 'settings' layer to top-level")
-
-    def _reload_settings(self) -> None:
-        """Перечитать config.json с диска — десктопный TUI/ctl пишет тот же файл
-        в другом процессе, и без перечитывания плагин не увидит его изменений
-        (а на следующем commit ещё и затрёт их). Decky кладёт всё в .settings."""
-        path = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "config.json")
-        try:
-            with open(path) as f:
-                self.settings.settings = json.load(f)
-        except Exception as e:
-            logger.debug(f"_reload_settings: {e}")

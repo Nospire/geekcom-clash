@@ -70,8 +70,7 @@ func (c Client) Servers() (GroupInfo, error) {
 	if err != nil {
 		return g, err
 	}
-	json.Unmarshal(b, &g)
-	return g, nil
+	return g, json.Unmarshal(b, &g)
 }
 
 func (c Client) Select(name string) error {

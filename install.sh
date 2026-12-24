@@ -56,7 +56,6 @@ function usage() {
   echo "  -v, --version <version>     Specify version"
   echo "      --no-privilege          Run without sudo"
   echo "      --without-plugin        Skip installing ${PACKAGE} plugin"
-  echo "      --without-binary        Skip installing Mihomo"
   echo "      --with-geo              Install MetaCubeX geo files (.dat, ~43MB) — по умолчанию НЕ ставятся"
   echo "      --without-geo           (legacy) Skip geo files explicitly"
   echo "      --without-dashboard     Skip installing dashboards"
@@ -151,8 +150,7 @@ while [[ $# -gt 0 ]]; do
       WITHOUT_PLUGIN=true
       shift
       ;;
-    --without-binary)
-      WITHOUT_BINARY=true
+    --without-binary)  # old commands still pass it; the core comes with the release
       shift
       ;;
     --without-geo)
@@ -275,7 +273,6 @@ else
   echo "Installing $REPO_NAME ..."
 fi
 if prompt_continue $WITHOUT_PLUGIN; then
-  clean_layout
   if [ -z "${SPECIFIED_VERSION}" ]; then
     API_URL="${API_BASE_URL}/repos/${AUTHOR}/${REPO_NAME}/releases/latest"
     RELEASE=$(curl -s "$API_URL")
@@ -299,49 +296,9 @@ if prompt_continue $WITHOUT_PLUGIN; then
   DL_DEST="${TEMP_DIR}/${PACKAGE}.zip"
   fetch "${RELEASE_URL}" "${DL_DEST}"
   unzip -oq "${DL_DEST}" -d "${TEMP_DIR}"
-  $SUDO rm -rf "${PLUGIN_DIR}"
+  # Only now: a failed download must leave the old version working.
+  clean_layout
   $SUDO mv "${TEMP_DIR}/${PACKAGE}" "${PLUGIN_DIR}"
-fi
-
-echo "Installing Binaries ..."
-if prompt_continue $WITHOUT_BINARY; then
-  BIN_DIR="${APP_DIR}"   # shared-core: mihomo всегда в APP_DIR (user-owned, без sudo)
-  mkdir -p "${BIN_DIR}"
-	echo "Installing Mihomo ..."
-
-  RELEASE=$(curl -s "${API_BASE_URL}/repos/MetaCubeX/mihomo/releases/latest")
-  MESSAGE=$(echo "${RELEASE}" | grep '"message"' | cut -d '"' -f 4)
-  RELEASE_VERSION=$(echo "${RELEASE}" | grep '"tag_name"' | cut -d '"' -f 4)
-	RELEASE_URL=$(echo "${RELEASE}" | grep "browser_download_url.*mihomo-linux-amd64-${RELEASE_VERSION}.gz\"" | cut -d '"' -f 4);
-
-  if [[ "${MESSAGE}" != "" ]]; then
-    echo "Github Error: ${MESSAGE}" >&2
-    exit 1
-  fi
-  if [ -z "${RELEASE_URL}" ]; then
-    echo "Failed to get latest release" >&2
-    exit 1
-  fi
-  echo "Version: ${RELEASE_VERSION}"
-
-  DL_DEST="${TEMP_DIR}/mihomo.gz"
-  INSTALL_DEST="${BIN_DIR}/mihomo"
-  fetch "${RELEASE_URL}" "${DL_DEST}"
-	gzip -d "${DL_DEST}"
-  rm -f "${INSTALL_DEST}"
-  mv "${TEMP_DIR}/mihomo" "${INSTALL_DEST}"
-	chmod +x "${INSTALL_DEST}"
-
-  # fail-loud: убедиться, что mihomo реально на месте и не обрезан (≥ 10 МБ).
-  # Иначе при троттле получалась «тихая» полу-установка без mihomo → VPN не
-  # включался (FileNotFoundError у тестера). Лучше упасть внятно, чем молча.
-  sz=$(stat -c%s "${INSTALL_DEST}" 2>/dev/null || echo 0)
-  if [ ! -s "${INSTALL_DEST}" ] || [ "${sz}" -lt 10000000 ]; then
-    echo "" >&2
-    echo "ОШИБКА: mihomo не докачался (${INSTALL_DEST}, ${sz} б)." >&2
-    echo "Скорее всего сеть/троттлинг прервали загрузку. Запустите установку ещё раз." >&2
-    exit 1
-  fi
 fi
 
 # Geo-файлы (MetaCubeX, ~43 МБ) по умолчанию НЕ ставим: наш конфиг маршрутит
@@ -410,7 +367,10 @@ if prompt_continue $WITHOUT_DESKTOP; then
   if [ -f "$DEPLOY" ]; then
     VER=$(grep '"version"' "${PLUGIN_DIR}/package.json" 2>/dev/null | head -1 | cut -d'"' -f4)
     GCC_USER="$(id -un)" GCC_PLUGIN_DIR="${PLUGIN_DIR}" GCC_VERSION="${VER}" GCC_WITH_GUI=1 \
-      bash "$DEPLOY" || echo "  desktop deploy failed (non-fatal)"
+      bash "$DEPLOY" || {
+        echo "ОШИБКА: не удалось поставить ядро и службу, VPN работать не будет. Запустите установку ещё раз." >&2
+        exit 1
+      }
     echo "  Готово: десктоп-GUI — ярлык «Geekcom Clash» на рабочем столе и в меню."
   else
     echo "  (desktop files not in this build, skipping)"
