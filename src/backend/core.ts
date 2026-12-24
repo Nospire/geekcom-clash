@@ -1,25 +1,8 @@
-export type ClashMode = "rule" | "global" | "direct";
-
-// Имя url-test группы из override.yaml (force-proxy-group.name).
-// На неё направляем селектор GLOBAL в режиме global.
-const FORCE_PROXY_GROUP = "GEEKCOM-VPN";
-
-const CLASH_MODES: ClashMode[] = ["rule", "global", "direct"];
-
-interface ClashConfigs {
-  mode?: string;
-}
-
 export interface Traffic {
   up: number;
   down: number;
   upTotal: number;
   downTotal: number;
-}
-
-export interface Memory {
-  inuse: number;
-  oslimit: number;
 }
 
 const getControllerUrl = (controllerPort: number, path: string) => {
@@ -30,64 +13,6 @@ const getHeaders = (secret: string): HeadersInit => {
   return {
     "Authorization": `Bearer ${secret}`,
   };
-};
-
-const normalizeClashMode = (mode: unknown): ClashMode | null => {
-  if (typeof mode !== "string")
-    return null;
-  const normalized = mode.toLowerCase();
-  if (!CLASH_MODES.includes(normalized as ClashMode))
-    return null;
-  return normalized as ClashMode;
-};
-
-export const getClashMode = async (controllerPort: number, secret: string): Promise<ClashMode | null> => {
-  const response = await fetch(getControllerUrl(controllerPort, "/configs"), {
-    method: "GET",
-    headers: getHeaders(secret),
-  });
-  if (!response.ok)
-    throw new Error(`GET /configs failed: ${response.status}`);
-
-  const configs = await response.json() as ClashConfigs;
-  return normalizeClashMode(configs.mode);
-};
-
-export const setClashMode = async (
-  controllerPort: number,
-  secret: string,
-  mode: ClashMode,
-): Promise<void> => {
-  const response = await fetch(getControllerUrl(controllerPort, "/configs"), {
-    method: "PATCH",
-    headers: {
-      ...getHeaders(secret),
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ mode }),
-  });
-  if (!response.ok)
-    throw new Error(`PATCH /configs failed: ${response.status}`);
-
-  // В режиме global трафик идёт через встроенный селектор GLOBAL, а он по
-  // умолчанию (и из-за store-selected) может указывать на DIRECT → VPN молча
-  // не работает. Направляем GLOBAL на нашу VPN-группу (force-proxy-group из
-  // override.yaml), чтобы «Global» реально гнал весь трафик через VPN.
-  // Best-effort: не валим переключение режима, если выбор не удался.
-  if (mode === "global") {
-    try {
-      await fetch(getControllerUrl(controllerPort, "/proxies/GLOBAL"), {
-        method: "PUT",
-        headers: {
-          ...getHeaders(secret),
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ name: FORCE_PROXY_GROUP }),
-      });
-    } catch {
-      // ignore — режим всё равно переключён
-    }
-  }
 };
 
 const isObject = (value: unknown): value is Record<string, unknown> => {
@@ -102,15 +27,6 @@ const normalizeTraffic = (value: unknown): Traffic | null => {
     down: value.down,
     upTotal: value.upTotal,
     downTotal: value.downTotal,
-  };
-};
-
-const normalizeMemory = (value: unknown): Memory | null => {
-  if (!isObject(value) || typeof value.inuse !== "number" || typeof value.oslimit !== "number")
-    return null;
-  return {
-    inuse: value.inuse,
-    oslimit: value.oslimit,
   };
 };
 
@@ -148,14 +64,12 @@ const streamJsonLines = async (
       const trimmed = line.trim();
       if (!trimmed)
         continue;
-      console.trace(`controller from ${path} stream: ${trimmed}`);
       callback(JSON.parse(trimmed));
     }
   }
 
   const trimmed = buffer.trim();
   if (trimmed) {
-    console.trace(`controller from ${path} stream: ${trimmed}`);
     callback(JSON.parse(trimmed));
   }
 };
@@ -170,18 +84,5 @@ export const streamTraffic = async (
     const traffic = normalizeTraffic(value);
     if (traffic)
       callback(traffic);
-  });
-};
-
-export const streamMemory = async (
-  controllerPort: number,
-  secret: string,
-  signal: AbortSignal,
-  callback: (memory: Memory) => void,
-): Promise<void> => {
-  await streamJsonLines(controllerPort, secret, "/memory", signal, (value) => {
-    const memory = normalizeMemory(value);
-    if (memory)
-      callback(memory);
   });
 };

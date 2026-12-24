@@ -1,7 +1,5 @@
-// geekcom-clash-gui — десктоп-GUI (Fyne) в стиле Steam.
-// Базовое окно: приветствие (нет подписок) ↔ главное (подключение + серверы +
-// режим + подписка). Всё на встроенном движке (service/subscription/config) и
-// API ядра (clashapi). Кастомные виджеты — widgets.go.
+// geekcom-clash-gui is the Desktop Mode window: the welcome screen while there
+// are no subscriptions, then connection, servers, routing mode and settings.
 package main
 
 import (
@@ -10,6 +8,9 @@ import (
 	"image/color"
 	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,12 +24,11 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/skip2/go-qrcode"
-	"gopkg.in/yaml.v3"
 
 	"geekcom-clash/internal/clashapi"
 	"geekcom-clash/internal/config"
-	"geekcom-clash/internal/paths"
 	"geekcom-clash/internal/service"
+	"geekcom-clash/internal/sharelink"
 	"geekcom-clash/internal/subscription"
 	"geekcom-clash/internal/webimport"
 )
@@ -37,59 +37,45 @@ import (
 var logoBytes []byte
 var logoRes = fyne.NewStaticResource("logo.png", logoBytes)
 
-var (
-	cBlue   = color.NRGBA{0x1a, 0x9f, 0xff, 0xff}
-	cInfo   = color.NRGBA{0x66, 0xc0, 0xf4, 0xff}
-	cGreen  = color.NRGBA{0x5b, 0xa3, 0x2b, 0xff}
-	cGreenT = color.NRGBA{0x8b, 0xc3, 0x4a, 0xff}
-	cAmber  = color.NRGBA{0xe8, 0xb8, 0x4b, 0xff}
-	cMuted  = color.NRGBA{0x8f, 0x98, 0xa0, 0xff}
-	cWhite  = color.NRGBA{0xff, 0xff, 0xff, 0xff}
-	cPanel  = color.NRGBA{0x1b, 0x28, 0x38, 0xff}
-	cRow    = color.NRGBA{0x1b, 0x28, 0x38, 0xff}
-	cSelBg  = color.NRGBA{0x1a, 0x9f, 0xff, 0x2a}
-	cRail   = color.NRGBA{0x13, 0x16, 0x1c, 0xff}
-)
-
 type srv struct {
 	name string
 	ping int
 }
 
 func main() {
-	a := app.NewWithID("org.geekcom.clash")
+	// Fyne takes the Deck's small screen for a high density one and makes the
+	// window almost twice as large, wider than the screen.
+	os.Setenv("FYNE_DISABLE_DPI_DETECTION", "true")
+	// The app id ties the window to geekcom-clash.desktop, or the taskbar shows a blank icon.
+	a := app.NewWithID("geekcom-clash")
 	loadLang()
-	a.Settings().SetTheme(steamTheme{})
+	a.Settings().SetTheme(geekcomTheme{})
 	w := a.NewWindow("Geekcom Clash")
 	w.SetIcon(logoRes)
-	w.Resize(fyne.NewSize(920, 540))
+	w.Resize(fyne.NewSize(960, 640))
 
 	var show func()
-	var curStop func()
+	stop := func() {}
 	show = func() {
-		if curStop != nil {
-			curStop()
-			curStop = nil
-		}
+		stop()
+		stop = func() {}
 		c, _ := config.Load()
 		if len(c.Subscriptions) == 0 {
 			w.SetContent(buildWelcome(w, show))
-		} else {
-			content, start, stop := buildMain(w, show)
-			curStop = stop
-			w.SetContent(content)
-			start()
+			return
 		}
+		content, start, stopMain := buildMain(w, show)
+		stop = stopMain
+		w.SetContent(content)
+		start()
 	}
 	show()
-	// Fyne-квирк: когда WM разворачивает окно на весь экран, первичная раскладка
-	// VScroll бывает устаревшей (прокрутка не активируется, пока не дёрнешь размер).
-	// Форсируем перелейаут вскоре после показа — по реальному размеру канвы.
+	// Fyne keeps a stale scroll layout when the window manager maximizes the
+	// window at start; a resize by one pixel makes it lay out again.
 	go func() {
 		time.Sleep(600 * time.Millisecond)
 		fyne.Do(func() {
-			sz := w.Canvas().Size()
-			if sz.Width > 1 && sz.Height > 1 {
+			if sz := w.Canvas().Size(); sz.Width > 1 && sz.Height > 1 {
 				w.Resize(sz.Subtract(fyne.NewSize(0, 1)))
 				w.Resize(sz)
 			}
@@ -98,353 +84,362 @@ func main() {
 	w.ShowAndRun()
 }
 
-// ── Приветствие (нет подписок) ──
+func logo(size float32) fyne.CanvasObject {
+	img := canvas.NewImageFromResource(logoRes)
+	img.FillMode = canvas.ImageFillContain
+	return container.NewGridWrap(fyne.NewSize(size, size), img)
+}
+
+// page puts the header above and the links below the content of every screen.
+func page(content fyne.CanvasObject, header ...fyne.CanvasObject) fyne.CanvasObject {
+	top := container.NewHBox(container.NewCenter(logo(44)),
+		container.NewCenter(newText("Geekcom Clash", cText, 22, true)), layout.NewSpacer())
+	for _, o := range header {
+		top.Add(container.NewCenter(o))
+	}
+	bottom := container.NewHBox(layout.NewSpacer(),
+		link(tr("Новости", "News"), "https://t.me/geekcomdeck_news"),
+		link(tr("Чат", "Chat"), "https://t.me/Geekcom_hub"),
+		link("Boosty", "https://boosty.to/steamdecks"),
+		container.NewCenter(newText(version(), cMuted, 14, false)))
+	return pad(12, 16, container.NewBorder(top, bottom, nil, nil, pad(6, 0, content)))
+}
+
+func link(label, address string) fyne.CanvasObject {
+	u, _ := url.Parse(address)
+	return widget.NewHyperlink(label, u)
+}
+
+// version is what the deploy script wrote next to the executable.
+func version() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	v, _ := os.ReadFile(filepath.Join(filepath.Dir(exe), ".deployed-version"))
+	return strings.TrimSpace(string(v))
+}
+
+// ── No subscriptions yet ──
 func buildWelcome(w fyne.Window, onChanged func()) fyne.CanvasObject {
-	cat := canvas.NewImageFromResource(logoRes)
-	cat.FillMode = canvas.ImageFillContain
-	catBox := container.NewGridWrap(fyne.NewSize(96, 96), cat)
+	title := newText(tr("Добавьте подписку", "Add a subscription"), cText, 22, true)
+	sub := newText(tr("Нужна ссылка от вашего VPN", "You need a link from your VPN provider"), cMuted, 15, false)
+	title.Alignment, sub.Alignment = fyne.TextAlignCenter, fyne.TextAlignCenter
+	return page(container.NewCenter(container.NewVBox(
+		container.NewCenter(logo(96)), title, sub, pad(8, 0, addButtons(w, onChanged)))),
+		langSwitch(onChanged))
+}
 
-	title := newText(tr("welcome_title"), cWhite, 22, true)
-	title.Alignment = fyne.TextAlignCenter
-	sub := newText(tr("welcome_sub"), cMuted, 14, false)
-	sub.Alignment = fyne.TextAlignCenter
-
-	paste := widget.NewButtonWithIcon(tr("paste_link"), theme.ContentPasteIcon(), func() {
-		askLink(w, onChanged)
-	})
+func addButtons(w fyne.Window, onChanged func()) fyne.CanvasObject {
+	paste := widget.NewButtonWithIcon(tr("Вставить ссылку", "Paste a link"), theme.ContentPasteIcon(),
+		func() { askLink(w, onChanged) })
 	paste.Importance = widget.HighImportance
-	phone := widget.NewButtonWithIcon(tr("phone_import"), theme.ComputerIcon(), func() {
-		phoneImport(w, onChanged)
-	})
-	btns := container.NewHBox(layout.NewSpacer(), paste, phone, layout.NewSpacer())
+	phone := widget.NewButtonWithIcon(tr("С телефона", "From a phone"), theme.ComputerIcon(),
+		func() { phoneImport(w, onChanged) })
+	return container.NewGridWithColumns(2, paste, phone)
+}
 
-	langRow := container.NewHBox(layout.NewSpacer(), langSelect(onChanged))
-	return container.NewBorder(container.NewPadded(langRow), nil, nil, nil,
-		container.NewCenter(container.NewVBox(
-			container.NewCenter(catBox),
-			title, sub,
-			gap(8),
-			btns,
-		)))
+// steamKeyboard opens or closes the on-screen keyboard. Without Steam running
+// the steam:// link would start it, so ask first.
+func steamKeyboard(action string) {
+	go func() {
+		if exec.Command("pgrep", "-x", "steam").Run() == nil {
+			exec.Command("xdg-open", "steam://"+action+"/keyboard").Run()
+		}
+	}()
 }
 
 func askLink(w fyne.Window, onChanged func()) {
 	entry := widget.NewMultiLineEntry()
-	entry.SetPlaceHolder("vless://…  /  vmess://…  /  ss://…  /  trojan://…  /  hysteria2://…  /  https://…/sub")
+	entry.Wrapping = fyne.TextWrapBreak
+	entry.SetPlaceHolder("https://…  vless://…  ss://…  trojan://…  hysteria2://…")
 	entry.SetMinRowsVisible(3)
-	hint := widget.NewLabel(tr("formats"))
-	hint.Wrapping = fyne.TextWrapWord
-	content := container.NewVBox(entry, hint)
-	d := dialog.NewCustomConfirm(tr("add_sub"), tr("add"), tr("cancel"), content, func(ok bool) {
-		if !ok {
-			return
-		}
-		link := strings.TrimSpace(entry.Text)
-		if link == "" {
-			return
-		}
-		go func() {
-			c, _ := config.Load()
-			res, err := subscription.Add(link, c.Subscriptions)
-			if err != nil {
-				fyne.Do(func() { dialog.ShowError(err, w) })
+	clip := strings.TrimSpace(fyne.CurrentApp().Clipboard().Content())
+	if strings.HasPrefix(clip, "http") || sharelink.LooksLikeSharelink(clip) {
+		entry.SetText(clip)
+	}
+	keyboard := widget.NewButton(tr("Показать клавиатуру", "Show keyboard"), func() {
+		w.Canvas().Focus(entry)
+		steamKeyboard("open")
+	})
+	d := dialog.NewCustomConfirm(tr("Ссылка на подписку", "Subscription link"), tr("Добавить", "Add"),
+		tr("Отмена", "Cancel"), container.NewVBox(entry, keyboard), func(ok bool) {
+			steamKeyboard("close")
+			link := strings.TrimSpace(entry.Text)
+			if !ok || link == "" {
 				return
 			}
-			config.RegisterSub(res.Name, res.URL)
-			fyne.Do(onChanged)
-		}()
-	}, w)
-	d.Resize(fyne.NewSize(520, 300))
+			go func() {
+				c, _ := config.Load()
+				res, err := subscription.Add(link, c.Subscriptions)
+				if err == nil {
+					err = config.RegisterSub(res.Name, res.URL)
+				}
+				fyne.Do(func() {
+					if err != nil {
+						dialog.ShowError(err, w)
+						return
+					}
+					onChanged()
+				})
+			}()
+		}, w)
+	d.Resize(fyne.NewSize(560, 280))
 	d.Show()
+	if entry.Text == "" {
+		w.Canvas().Focus(entry)
+		steamKeyboard("open")
+	}
 }
 
-func phoneImport(w fyne.Window, after func()) {
-	link, stop, err := webimport.Start(func(name string) { fyne.Do(after) })
+func phoneImport(w fyne.Window, onChanged func()) {
+	var d dialog.Dialog
+	address, stop, err := webimport.Start(func(string) {
+		fyne.Do(func() {
+			d.Hide()
+			onChanged()
+		})
+	})
 	if err != nil {
 		dialog.ShowError(err, w)
 		return
 	}
-	var qrObj fyne.CanvasObject = newText("", cMuted, 13, false)
-	if png, e := qrcode.Encode(link, qrcode.Medium, 200); e == nil {
+	body := container.NewVBox(newText(tr("Откройте на телефоне и вставьте ссылку там:", "Open this on your phone and paste the link there:"), cMuted, 15, false))
+	if png, err := qrcode.Encode(address, qrcode.Medium, 200); err == nil {
 		img := canvas.NewImageFromResource(fyne.NewStaticResource("qr.png", png))
 		img.FillMode = canvas.ImageFillContain
-		qrObj = container.NewGridWrap(fyne.NewSize(180, 180), img)
+		body.Add(container.NewCenter(container.NewGridWrap(fyne.NewSize(180, 180), img)))
 	}
-	var d dialog.Dialog
-	// Явная кнопка «Закрыть» ВНУТРИ тела: даже если на весь экран Fyne спозиционирует
-	// диалог низко и штатная кнопка уйдёт под экран — эту видно (тело прокручивается).
-	closeBtn := widget.NewButton(tr("close"), func() { d.Hide() })
-	closeBtn.Importance = widget.HighImportance
-	body := container.NewVBox(
-		newText(tr("scan_or_open"), cMuted, 13, false),
-		container.NewCenter(qrObj),
-		container.NewCenter(newText(link, cInfo, 16, true)),
-		newText(tr("paste_there"), cMuted, 13, false),
-		container.NewCenter(closeBtn),
-	)
-	d = dialog.NewCustom(tr("phone_import"), tr("close"), container.NewVScroll(body), w)
-	d.SetOnClosed(func() { stop() })
-	d.Resize(fyne.NewSize(360, 440))
+	body.Add(container.NewCenter(newText(address, cText, 17, true)))
+	d = dialog.NewCustom(tr("Добавить с телефона", "Add from a phone"), tr("Закрыть", "Close"), body, w)
+	d.SetOnClosed(stop)
 	d.Show()
 }
 
-func addChooser(w fyne.Window, after func()) {
-	var d dialog.Dialog
-	paste := widget.NewButtonWithIcon(tr("paste_link"), theme.ContentPasteIcon(),
-		func() { d.Hide(); askLink(w, after) })
-	paste.Importance = widget.HighImportance
-	phone := widget.NewButtonWithIcon(tr("phone_import"), theme.ComputerIcon(),
-		func() { d.Hide(); phoneImport(w, after) })
-	d = dialog.NewCustom(tr("add_sub"), tr("cancel"), container.NewVBox(paste, phone), w)
-	d.Show()
-}
-
-// ── Настройки ──
+// ── Settings ──
 func buildSettings(w fyne.Window, back func()) fyne.CanvasObject {
-	backBtn := widget.NewButtonWithIcon(tr("back"), theme.NavigateBackIcon(), back)
+	c, _ := config.Load()
+	// Everything but autostart is read by the core when it starts.
+	apply := func(key string, value any) {
+		go func() {
+			err := config.Set(key, value)
+			if err == nil && service.IsActive() {
+				err = service.Restart()
+			}
+			showError(w, err)
+		}()
+	}
+	toggle := func(on bool, set func(bool)) fyne.CanvasObject {
+		t := newToggleSwitch()
+		t.On = on
+		t.OnTap = func() {
+			t.On = !t.On
+			t.Refresh()
+			set(t.On)
+		}
+		return t
+	}
 
-	autostart := settingToggle(tr("autostart"),
-		func() bool { c, _ := config.Load(); return c.Autostart },
-		func(v bool) { config.Set("autostart", v) })
+	modes := []string{"fake-ip", "redir-host"}
+	var dns *segments
+	dns = newSegments([]string{"Fake-IP", "Redir-Host"}, func(i int) {
+		dns.Select(i)
+		apply("enhanced_mode", modes[i])
+	})
+	dns.Select(slices.Index(modes, c.EnhancedMode))
 
-	remote := settingToggle(tr("remote_access"),
-		func() bool { c, _ := config.Load(); return c.AllowRemoteAccess },
-		func(v bool) {
-			go func() {
-				config.Set("allow_remote_access", v)
-				if service.IsActive() {
-					service.Restart()
-				}
-			}()
-		})
-
-	dnsFake := segment("Fake-IP")
-	dnsRedir := segment("Redir-Host")
-	applyDNS := func() {
+	panel := widget.NewSelect([]string{"metacubexd", "yacd", "zashboard"}, nil)
+	panel.PlaceHolder = tr("Выберите", "Choose")
+	panel.SetSelected(c.Dashboard)
+	panel.OnChanged = func(v string) { apply("dashboard", v) }
+	open := widget.NewButton(tr("Открыть", "Open"), func() {
+		if panel.Selected == "" || !service.IsActive() {
+			dialog.ShowInformation(tr("Веб-панель", "Web panel"),
+				tr("Выберите панель и включите VPN", "Choose a panel and turn the VPN on"), w)
+			return
+		}
 		c, _ := config.Load()
-		setSeg(dnsFake, c.EnhancedMode == "fake-ip")
-		setSeg(dnsRedir, c.EnhancedMode == "redir-host")
-	}
-	setDNS := func(m string) {
-		go func() {
-			config.Set("enhanced_mode", m)
-			if service.IsActive() {
-				service.Restart()
-			}
-			fyne.Do(applyDNS)
-		}()
-	}
-	dnsFake.OnTap = func() { setDNS("fake-ip") }
-	dnsRedir.OnTap = func() { setDNS("redir-host") }
-	applyDNS()
-	dnsRow := card(container.NewVBox(
-		newText(tr("dns_mode"), cMuted, 12, false),
-		container.NewGridWithColumns(2, dnsFake, dnsRedir)))
+		u, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d/ui/%s/?hostname=127.0.0.1&port=%d&secret=%s",
+			c.ControllerPort, panel.Selected, c.ControllerPort, url.QueryEscape(c.Secret)))
+		fyne.CurrentApp().OpenURL(u)
+	})
 
-	dash := widget.NewSelect([]string{"metacubexd", "yacd"}, nil)
-	if c, _ := config.Load(); c.Dashboard != "" {
-		dash.SetSelected(c.Dashboard)
-	}
-	dash.OnChanged = func(v string) { // после SetSelected — иначе рестарт при открытии
-		go func() {
-			config.Set("dashboard", v)
-			if service.IsActive() {
-				service.Restart()
-			}
-		}()
-	}
-	dashRow := card(container.NewBorder(nil, nil,
-		newText(tr("dashboard"), cWhite, 15, false), dash, layout.NewSpacer()))
-
-	ver := card(container.NewBorder(nil, nil,
-		newText(tr("plugin_ver"), cWhite, 14, false),
-		newText(tr("engine_line"), cMuted, 12, false), layout.NewSpacer()))
-
-	links := card(container.NewVBox(
-		newText(tr("community"), cMuted, 12, false),
-		container.NewGridWithColumns(2,
-			widget.NewHyperlink("Boosty", mustURL("https://boosty.to/steamdecks")),
-			widget.NewHyperlink(tr("link_channel"), mustURL("https://t.me/geekcom_deck_games")),
-			widget.NewHyperlink(tr("link_news"), mustURL("https://t.me/geekcomdeck_news")),
-			widget.NewHyperlink(tr("link_chat"), mustURL("https://t.me/Geekcom_hub")),
-			widget.NewHyperlink("GitHub", mustURL("https://github.com/Nospire/geekcom-clash")))))
-
-	langRow := card(container.NewBorder(nil, nil,
-		newText(tr("language"), cWhite, 15, false),
-		langSelect(func() { w.SetContent(buildSettings(w, back)) }), layout.NewSpacer()))
-
-	body := container.NewVBox(langRow, autostart, remote, dnsRow, dashRow, ver, links)
-	header := container.NewHBox(backBtn, layout.NewSpacer(), newText(tr("settings"), cWhite, 16, true))
-	return container.NewBorder(container.NewPadded(header), nil, nil, nil,
-		container.NewVScroll(container.NewPadded(body)))
+	body := column(
+		row(tr("Включать VPN вместе с системой", "Turn the VPN on at startup"), toggle(c.Autostart, func(v bool) {
+			go func() { showError(w, service.SetAutostart(v)) }()
+		})),
+		row(tr("Веб-панель", "Web panel"), container.NewHBox(panel, open)),
+		row(tr("Веб-панель доступна из домашней сети", "Web panel is open to the home network"),
+			toggle(c.AllowRemoteAccess, func(v bool) { apply("allow_remote_access", v) })),
+		row(tr("Режим DNS", "DNS mode"), dns.box),
+	)
+	return page(body, langSwitch(func() { w.SetContent(buildSettings(w, back)) }),
+		widget.NewButtonWithIcon(tr("Назад", "Back"), theme.NavigateBackIcon(), back))
 }
 
-func settingToggle(label string, get func() bool, set func(bool)) fyne.CanvasObject {
-	t := newToggleSwitch()
-	t.On = get()
-	t.OnTap = func() {
-		t.On = !t.On
-		t.Refresh()
-		set(t.On)
+func showError(w fyne.Window, err error) {
+	if err != nil {
+		fyne.Do(func() { dialog.ShowError(err, w) })
 	}
-	return card(container.NewBorder(nil, nil, newText(label, cWhite, 15, false),
-		container.NewCenter(t), layout.NewSpacer()))
 }
 
-func mustURL(s string) *url.URL {
-	u, _ := url.Parse(s)
-	return u
-}
-
-// ── Главное окно (есть подписка) ──
-func buildMain(w fyne.Window, onChanged func()) (fyne.CanvasObject, func(), func()) {
+// ── Main screen ──
+func buildMain(w fyne.Window, onChanged func()) (content fyne.CanvasObject, start, stop func()) {
 	api := clashapi.New()
 
-	ring := canvas.NewCircle(color.Transparent)
-	ring.StrokeWidth = 4
-	ring.StrokeColor = cMuted
-	cat := canvas.NewImageFromResource(logoRes)
-	cat.FillMode = canvas.ImageFillContain
-	ringBox := container.NewGridWrap(fyne.NewSize(78, 78),
-		container.NewStack(ring, container.NewCenter(
-			container.NewGridWrap(fyne.NewSize(46, 46), cat))))
-
-	statusBig := newText(tr("disconnected"), cMuted, 22, true)
-	statusSub := newText("", cMuted, 13, false)
-	toggle := newToggleSwitch()
-
-	segRule := segment(tr("mode_rule"))
-	segGlobal := segment(tr("mode_global"))
-	segDirect := segment(tr("mode_direct"))
+	dot := canvas.NewCircle(cMuted)
+	status := newText("", cText, 20, true)
+	server := newText("", cMuted, 15, false)
+	power := widget.NewButton("", nil)
 
 	serverList := container.NewVBox()
 	var servers []srv
 	var current string
-	var refresh func()
+	var refresh, rebuildSubs func()
+	subs := container.NewVBox()
+	var shownSubs string
 
 	rebuildServers := func() {
 		serverList.Objects = nil
 		for _, s := range servers {
-			s := s
-			nt := newText(displayName(s.name), cWhite, 14, false)
-			if s.name == current {
-				nt.Color = cInfo
-			}
-			pt := newText("", cMuted, 13, false)
+			ping := newText("", cMuted, 14, false)
 			if s.ping > 0 {
-				pt.Text = fmt.Sprintf("%d ms", s.ping)
+				ping.Text = fmt.Sprintf(tr("%d мс", "%d ms"), s.ping)
+				ping.Color = cWarning
 				if s.ping < 80 {
-					pt.Color = cGreenT
-				} else {
-					pt.Color = cAmber
+					ping.Color = cPositive
 				}
 			}
-			fill := cRow
-			if s.name == current {
-				fill = cSelBg
+			r := newTapCard(container.NewBorder(nil, nil, newText(displayName(s.name), cText, 15, s.name == current), ping),
+				rowFill(s.name == current), 10, 14)
+			r.OnTap = func() {
+				go func() {
+					// While the core is off the choice waits in the config, see clashapi.ApplySaved.
+					err := config.Set("current_node", s.name)
+					if err == nil && service.IsActive() {
+						err = api.Select(s.name)
+					}
+					showError(w, err)
+					fyne.Do(refresh)
+				}()
 			}
-			row := newTapCard(container.NewBorder(nil, nil, nt, pt, layout.NewSpacer()), fill)
-			row.OnTap = func() { go func() { api.Select(s.name); fyne.Do(refresh) }() }
-			serverList.Add(row)
+			serverList.Add(r)
 		}
 		serverList.Refresh()
 	}
 
-	pingAll := func() {
-		for i := range servers {
-			servers[i].ping = api.Delay(servers[i].name)
-		}
-		fyne.Do(rebuildServers)
+	modes := []string{"rule", "global", "direct"}
+	modeHint := newText("", cMuted, 14, false)
+	mode := newSegments([]string{tr("Правила", "Rules"), tr("Всё через VPN", "Everything"), tr("Напрямую", "Direct")}, func(i int) {
+		go func() {
+			err := config.Set("mode", modes[i])
+			if err == nil && service.IsActive() {
+				err = api.SetMode(modes[i])
+			}
+			showError(w, err)
+			fyne.Do(refresh)
+		}()
+	})
+	hints := map[string]string{
+		"rule":   tr("Что идёт через VPN, решают правила подписки", "The subscription rules decide what uses the VPN"),
+		"global": tr("Весь трафик идёт через VPN", "All traffic uses the VPN"),
+		"direct": tr("VPN не используется", "The VPN is not used"),
 	}
 
-	// refresh: ВСЁ блокирующее (service.IsActive — subprocess, api.* — HTTP с
-	// таймаутом) делаем в горутине, в UI-поток отдаём только обновление виджетов.
-	// Иначе ядро тормозит/недоступно → окно виснет.
+	// Asking systemd and the core can block, so only the widgets are touched on the UI thread.
 	refresh = func() {
 		go func() {
 			connected := service.IsActive()
-			mode := api.Mode()
-			var list []srv
-			var cur, subText string
+			c, _ := config.Load()
+			var g clashapi.GroupInfo
 			if connected {
-				if g, err := api.Servers(); err == nil {
-					cur = g.Now
-					old := map[string]int{}
-					for _, s := range servers {
-						old[s.name] = s.ping
-					}
-					for _, n := range g.All {
-						list = append(list, srv{name: n, ping: old[n]})
-					}
-					sort.SliceStable(list, func(i, j int) bool { return list[i].name == clashapi.AutoNode })
-					subText = tr("server_prefix") + displayName(cur)
-				}
-			} else {
-				names, c2 := offlineNodes()
-				for _, n := range names {
-					list = append(list, srv{name: n})
-				}
-				cur = c2
-				if len(names) > 0 {
-					subText = tr("server_prefix") + displayName(cur) + tr("connect_hint")
-				} else {
-					subText = tr("connect_prompt")
-				}
+				g, _ = api.Servers()
+			}
+			if g.All == nil {
+				g, _ = clashapi.SavedServers()
 			}
 			fyne.Do(func() {
-				toggle.On = connected
-				toggle.Refresh()
-				if connected {
-					statusBig.Text = tr("connected")
-					statusBig.Color = cGreenT
-					ring.StrokeColor = cGreen
-				} else {
-					statusBig.Text = tr("disconnected")
-					statusBig.Color = cMuted
-					ring.StrokeColor = cMuted
+				old := map[string]int{}
+				for _, s := range servers {
+					old[s.name] = s.ping
 				}
-				statusBig.Refresh()
-				ring.Refresh()
-				setSeg(segRule, mode == "rule")
-				setSeg(segGlobal, mode == "global")
-				setSeg(segDirect, mode == "direct")
-				servers = list
-				current = cur
-				statusSub.Text = subText
-				statusSub.Refresh()
+				servers = nil
+				for _, n := range g.All {
+					servers = append(servers, srv{n, old[n]})
+				}
+				sort.SliceStable(servers, func(i, j int) bool {
+					return servers[i].name == clashapi.AutoNode && servers[j].name != clashapi.AutoNode
+				})
+				current = g.Now
+				if shown := fmt.Sprint(c.Current, c.Subscriptions); shown != shownSubs {
+					shownSubs = shown
+					rebuildSubs()
+				}
+
+				dot.FillColor = cMuted
+				status.Text = tr("VPN выключен", "VPN is off")
+				power.SetText(tr("Включить", "Turn on"))
+				power.Importance = widget.HighImportance
+				if connected {
+					dot.FillColor = cPositive
+					status.Text = tr("VPN включён", "VPN is on")
+					power.SetText(tr("Выключить", "Turn off"))
+					power.Importance = widget.MediumImportance
+				}
+				server.Text = displayName(g.Now)
+				power.Enable()
+				dot.Refresh()
+				status.Refresh()
+				server.Refresh()
+				power.Refresh()
+				mode.Select(slices.Index(modes, c.Mode))
+				modeHint.Text = hints[c.Mode]
+				modeHint.Refresh()
 				rebuildServers()
-				if connected {
-					go pingAll()
-				}
 			})
 		}()
 	}
 
-	toggle.OnTap = func() {
-		statusBig.Text = "…"
-		statusBig.Color = cMuted
-		statusBig.Refresh()
+	pingAll := func() {
+		if !service.IsActive() {
+			return
+		}
+		g, err := api.Servers()
+		if err != nil {
+			return
+		}
+		for _, n := range g.All {
+			ping := api.Delay(n)
+			fyne.Do(func() {
+				if i := slices.IndexFunc(servers, func(s srv) bool { return s.name == n }); i >= 0 {
+					servers[i].ping = ping
+					rebuildServers()
+				}
+			})
+		}
+	}
+
+	power.OnTapped = func() {
+		power.Disable()
+		status.Text = tr("Минутку…", "One moment…")
+		status.Refresh()
 		go func() {
+			var err error
 			if service.IsActive() {
-				service.Stop()
+				err = service.Stop()
 			} else {
-				service.Start()
+				err = service.Start()
 			}
-			time.Sleep(900 * time.Millisecond)
+			showError(w, err)
 			fyne.Do(refresh)
+			pingAll()
 		}()
 	}
 
-	// Сохраняем режим в настройки (запоминается между off→on/рестартами: regen
-	// пишет его в running_config) И применяем вживую. При выключенном VPN api.SetMode
-	// не сработает — но config.Set сохранит, и режим применится при следующем старте.
-	setMode := func(m string) { go func() { config.Set("mode", m); api.SetMode(m); fyne.Do(refresh) }() }
-	segRule.OnTap = func() { setMode("rule") }
-	segGlobal.OnTap = func() { setMode("global") }
-	segDirect.OnTap = func() { setMode("direct") }
-
-	subsBox := container.NewVBox()
-	var rebuildSubs func()
+	changed := func() {
+		shownSubs = ""
+		refresh()
+	}
 	rebuildSubs = func() {
 		c, _ := config.Load()
 		names := make([]string, 0, len(c.Subscriptions))
@@ -452,93 +447,96 @@ func buildMain(w fyne.Window, onChanged func()) (fyne.CanvasObject, func(), func
 			names = append(names, n)
 		}
 		sort.Strings(names)
-		subsBox.Objects = nil
+		subs.Objects = nil
 		for _, name := range names {
-			name := name
-			nt := newText(name, cWhite, 14, false)
-			fill := cRow
-			if name == c.Current {
-				nt.Color = cInfo
-				fill = cSelBg
+			restartCurrent := func() error {
+				if c, _ := config.Load(); c.Current == name && service.IsActive() {
+					return service.Restart()
+				}
+				return nil
+			}
+			tools := container.NewHBox()
+			if address := c.Subscriptions[name]; strings.HasPrefix(address, "http") {
+				var update *widget.Button
+				update = widget.NewButtonWithIcon("", theme.ViewRefreshIcon(), func() {
+					update.Disable()
+					go func() {
+						err := subscription.Update(name, address)
+						if err == nil {
+							err = restartCurrent()
+						}
+						showError(w, err)
+						fyne.Do(changed)
+					}()
+				})
+				update.Importance = widget.LowImportance
+				tools.Add(update)
 			}
 			del := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
-				dialog.ShowConfirm(tr("del_sub"), fmt.Sprintf(tr("del_confirm"), name), func(ok bool) {
-					if !ok {
-						return
-					}
-					go func() {
-						config.RemoveSub(name)
-						cc, _ := config.Load()
-						if len(cc.Subscriptions) == 0 {
-							fyne.Do(onChanged)
+				dialog.ShowCustomConfirm(tr("Удалить подписку?", "Delete the subscription?"), tr("Удалить", "Delete"),
+					tr("Отмена", "Cancel"), widget.NewLabel(name), func(ok bool) {
+						if !ok {
 							return
 						}
-						fyne.Do(func() { rebuildSubs(); refresh() })
-					}()
-				}, w)
+						go func() {
+							err := config.RemoveSub(name)
+							showError(w, err)
+							c, _ := config.Load()
+							if len(c.Subscriptions) == 0 {
+								// Nothing is left to connect with.
+								showError(w, service.Stop())
+								fyne.Do(onChanged)
+								return
+							}
+							if service.IsActive() {
+								showError(w, service.Restart())
+							}
+							fyne.Do(changed)
+						}()
+					}, w)
 			})
 			del.Importance = widget.LowImportance
-			row := newTapCard(container.NewBorder(nil, nil, nt, del, layout.NewSpacer()), fill)
-			row.OnTap = func() {
+			tools.Add(del)
+			r := newTapCard(container.NewBorder(nil, nil,
+				container.NewCenter(newText(name, cText, 15, name == c.Current)), tools), rowFill(name == c.Current), 2, 14)
+			r.OnTap = func() {
 				go func() {
-					config.SetCurrent(name)
-					if service.IsActive() {
-						service.Restart()
+					err := config.SetCurrent(name)
+					if err == nil {
+						err = restartCurrent()
 					}
-					fyne.Do(func() { rebuildSubs(); refresh() })
+					showError(w, err)
+					fyne.Do(changed)
 				}()
 			}
-			subsBox.Add(row)
+			subs.Add(r)
 		}
-		add := widget.NewButtonWithIcon(tr("add_sub"), theme.ContentAddIcon(), func() {
-			addChooser(w, func() { fyne.Do(func() { rebuildSubs(); refresh() }) })
-		})
-		add.Importance = widget.HighImportance
-		subsBox.Add(add)
-		subsBox.Refresh()
+		subs.Refresh()
 	}
 
-	connContent := container.NewBorder(nil, nil, ringBox, container.NewCenter(toggle),
-		container.NewVBox(layout.NewSpacer(), statusBig, statusSub, layout.NewSpacer()))
-	connCard := card(connContent)
-
-	modeRow := container.NewGridWithColumns(3, segRule, segGlobal, segDirect)
-
-	left := container.NewVBox(
-		connCard,
-		newText(tr("routing_mode"), cMuted, 12, false),
-		modeRow,
-		gap(8),
-		newText(tr("subscriptions"), cMuted, 12, false),
-		subsBox,
+	connection := card(container.NewBorder(nil, nil, nil,
+		container.NewCenter(container.NewGridWrap(fyne.NewSize(150, 48), power)),
+		container.NewVBox(container.NewHBox(container.NewCenter(container.NewGridWrap(fyne.NewSize(10, 10), dot)), status), server)))
+	left := column(
+		connection,
+		card(container.NewVBox(newText(tr("Маршруты", "Routing"), cText, 17, true), mode.box, modeHint)),
+		card(container.NewVBox(newText(tr("Подписки", "Subscriptions"), cText, 17, true), subs, addButtons(w, changed))),
 	)
+	ping := widget.NewButton(tr("Проверить", "Test"), func() { go pingAll() })
+	right := card(container.NewBorder(
+		container.NewBorder(nil, nil, container.NewCenter(newText(tr("Серверы", "Servers"), cText, 17, true)), ping),
+		nil, nil, nil, container.NewVScroll(serverList)))
 
-	rightInner := container.NewBorder(
-		container.NewPadded(newText(tr("servers"), cMuted, 13, false)), nil, nil, nil,
-		container.NewVScroll(serverList))
-	right := container.NewStack(roundRect(cRail), container.NewPadded(rightInner))
-
-	// Левую колонку (подписки + «+ Добавить») оборачиваем в VScroll: при большом
-	// числе подписок список и кнопка добавления больше не уезжают за низ экрана.
-	split := container.NewHSplit(container.NewPadded(container.NewVScroll(left)), container.NewPadded(right))
-	split.Offset = 0.56
-
-	logo := canvas.NewImageFromResource(logoRes)
-	logo.FillMode = canvas.ImageFillContain
-	logoBox := container.NewGridWrap(fyne.NewSize(24, 24), logo)
-	gear := widget.NewButtonWithIcon("", theme.SettingsIcon(), nil)
-	appbar := container.NewBorder(nil, nil,
-		container.NewHBox(logoBox, newText("Geekcom Clash", cWhite, 15, false)),
-		gear, layout.NewSpacer())
-	root := container.NewBorder(container.NewPadded(appbar), nil, nil, nil, split)
-
-	gear.OnTapped = func() {
-		w.SetContent(buildSettings(w, func() { w.SetContent(root) }))
-	}
+	var root fyne.CanvasObject
+	settings := widget.NewButtonWithIcon(tr("Настройки", "Settings"), theme.SettingsIcon(), func() {
+		w.SetContent(buildSettings(w, onChanged))
+	})
+	root = page(container.NewGridWithColumns(2, left, right), langSwitch(onChanged), settings)
 
 	quit := make(chan struct{})
-	start := func() {
-		rebuildSubs()
+	start = func() {
+		refresh()
+		go pingAll()
 		go func() {
 			t := time.NewTicker(4 * time.Second)
 			defer t.Stop()
@@ -551,160 +549,21 @@ func buildMain(w fyne.Window, onChanged func()) (fyne.CanvasObject, func(), func
 				}
 			}
 		}()
-		refresh()
 	}
-	stop := func() {
-		select {
-		case <-quit:
-		default:
-			close(quit)
-		}
-	}
-	return root, start, stop
+	return root, start, func() { close(quit) }
 }
 
 // ── helpers ──
+func rowFill(selected bool) color.Color {
+	if selected {
+		return cSelected
+	}
+	return cBackground
+}
+
 func displayName(n string) string {
 	if n == clashapi.AutoNode {
-		return tr("auto")
+		return tr("Авто, самый быстрый", "Auto, the fastest")
 	}
 	return n
-}
-
-func offlineNodes() ([]string, string) {
-	c, _ := config.Load()
-	if c.Current == "" {
-		return nil, ""
-	}
-	data, err := os.ReadFile(paths.SubPath(c.Current))
-	if err != nil {
-		return nil, ""
-	}
-	var doc struct {
-		Proxies []struct {
-			Name string `yaml:"name"`
-		} `yaml:"proxies"`
-	}
-	yaml.Unmarshal(data, &doc)
-	names := []string{clashapi.AutoNode}
-	for _, p := range doc.Proxies {
-		if p.Name != "" {
-			names = append(names, p.Name)
-		}
-	}
-	cur := c.CurrentNode
-	if cur == "" {
-		cur = clashapi.AutoNode
-	}
-	return names, cur
-}
-
-func gap(h float32) fyne.CanvasObject {
-	r := canvas.NewRectangle(color.Transparent)
-	r.SetMinSize(fyne.NewSize(0, h))
-	return r
-}
-
-func newText(s string, c color.Color, size float32, bold bool) *canvas.Text {
-	t := canvas.NewText(s, c)
-	t.TextSize = size
-	t.TextStyle = fyne.TextStyle{Bold: bold}
-	return t
-}
-
-func segment(label string) *tapCard {
-	t := newText(label, cMuted, 14, false)
-	t.Alignment = fyne.TextAlignCenter
-	return newTapCard(container.NewCenter(t), cPanel)
-}
-
-func setSeg(s *tapCard, active bool) {
-	t := segText(s)
-	if active {
-		s.SetFill(cBlue)
-		if t != nil {
-			t.Color = color.NRGBA{0x06, 0x12, 0x1f, 0xff}
-			t.Refresh()
-		}
-	} else {
-		s.SetFill(cPanel)
-		if t != nil {
-			t.Color = cMuted
-			t.Refresh()
-		}
-	}
-}
-
-func segText(s *tapCard) *canvas.Text {
-	if cen, ok := s.content.(*fyne.Container); ok && len(cen.Objects) > 0 {
-		if t, ok := cen.Objects[0].(*canvas.Text); ok {
-			return t
-		}
-	}
-	return nil
-}
-
-func roundRect(c color.Color) *canvas.Rectangle {
-	r := canvas.NewRectangle(c)
-	r.CornerRadius = 12
-	return r
-}
-
-func card(content fyne.CanvasObject) fyne.CanvasObject {
-	r := canvas.NewRectangle(cPanel)
-	r.CornerRadius = 12
-	return container.NewStack(r, container.NewPadded(content))
-}
-
-type steamTheme struct{}
-
-var _ fyne.Theme = steamTheme{}
-
-func (steamTheme) Color(n fyne.ThemeColorName, _ fyne.ThemeVariant) color.Color {
-	switch n {
-	case theme.ColorNameBackground:
-		return color.NRGBA{0x17, 0x1a, 0x21, 0xff}
-	case theme.ColorNameForeground:
-		return color.NRGBA{0xc6, 0xd4, 0xdf, 0xff}
-	case theme.ColorNameButton, theme.ColorNameInputBackground:
-		return cPanel
-	case theme.ColorNameDisabled, theme.ColorNameDisabledButton:
-		return color.NRGBA{0x2f, 0x39, 0x47, 0xff}
-	case theme.ColorNamePrimary:
-		return cBlue
-	case theme.ColorNameHover:
-		return color.NRGBA{0x24, 0x35, 0x4a, 0xff}
-	case theme.ColorNameSeparator:
-		return color.NRGBA{0x0a, 0x0d, 0x12, 0xff}
-	case theme.ColorNamePlaceHolder:
-		return cMuted
-	case theme.ColorNameScrollBar:
-		return color.NRGBA{0x2a, 0x3a, 0x52, 0xff}
-	case theme.ColorNameSelection:
-		return color.NRGBA{0x1a, 0x9f, 0xff, 0x33}
-	}
-	return theme.DefaultTheme().Color(n, theme.VariantDark)
-}
-
-func (steamTheme) Font(s fyne.TextStyle) fyne.Resource     { return theme.DefaultTheme().Font(s) }
-func (steamTheme) Icon(n fyne.ThemeIconName) fyne.Resource { return theme.DefaultTheme().Icon(n) }
-
-// Size — Steam-плотность под палец: тонкий скроллбар, скруглённые инпуты под
-// карточки, чуть крупнее текст и базовый паддинг.
-func (steamTheme) Size(n fyne.ThemeSizeName) float32 {
-	switch n {
-	case theme.SizeNamePadding:
-		return 5
-	case theme.SizeNameInnerPadding:
-		return 10
-	case theme.SizeNameText:
-		return 15
-	case theme.SizeNameScrollBar:
-		return 10
-	case theme.SizeNameScrollBarSmall:
-		return 4
-	case theme.SizeNameInputRadius, theme.SizeNameSelectionRadius:
-		return 9
-	}
-	return theme.DefaultTheme().Size(n)
 }

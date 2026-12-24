@@ -57,3 +57,8 @@ cli/*
 cli/decky
 
 /dev.sh
+
+# Built and downloaded by CI
+/desktop/geekcom-clash
+/desktop/geekcom-clash-gui
+/desktop/mihomo

@@ -133,6 +133,7 @@ async def download_with_progress(url: str, name: str, progress_callback: Progres
             connector=aiohttp.TCPConnector(ssl=get_ssl_context()),
             timeout=aiohttp.ClientTimeout(0)) as session:
             async with session.get(url) as response:
+                response.raise_for_status()
                 total_size = int(response.headers.get("Content-Length", 0))
                 logger.debug(f"downloading: {total_size} bytes")
                 while True:

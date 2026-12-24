@@ -1,18 +1,16 @@
 import {
   ButtonItem,
+  Dropdown,
+  DropdownItem,
+  DropdownOption,
+  Field,
+  Navigation,
   PanelSection,
   PanelSectionRow,
   Router,
+  SidebarNavigation,
   staticClasses,
   ToggleField,
-  SidebarNavigation,
-  DropdownOption,
-  Navigation,
-  DropdownItem,
-  SliderField,
-  NotchLabel,
-  Field,
-  Dropdown,
 } from "@decky/ui";
 import {
   addEventListener,
@@ -22,721 +20,212 @@ import {
   toaster
 } from "@decky/api";
 
-import { FC, useEffect, useLayoutEffect, useState } from "react";
+import { FC, useEffect, useState } from "react";
 import { t } from 'i18next';
-import { QRCodeCanvas } from "qrcode.react";
 
-import { About, Import, Manage, Upgrade } from "./pages";
-import { backend, Config, EnhancedMode, ResourceType } from "./backend";
-import {
-  ClashMode,
-  Memory,
-  Traffic,
-  getClashMode,
-  setClashMode as patchClashMode,
-  streamMemory,
-  streamTraffic,
-} from "./backend/core";
-import { ActionButtonItem, FullWidthFieldScope, IconButton, InstallationGuide, RowField } from "./components";
+import { About, Import, Manage, Settings, Upgrade } from "./pages";
+import { backend, ClashMode, Config } from "./backend";
+import { Traffic, streamTraffic } from "./backend/core";
+import { FullWidthFieldScope, IconButton, RowField } from "./components";
 import { localizationManager, L } from "./i18n";
 import { BRAND } from "./branding";
-import { DeckyClashIcon, TIPS_TIMEOUT } from "./global";
-import { FaExternalLinkAlt, FaPencilAlt } from "react-icons/fa";
+import { DeckyClashIcon } from "./global";
+import { FaPencilAlt, FaRedoAlt } from "react-icons/fa";
 
-let subscriptions: Record<string, string> = {};
+// Kept between openings of the panel, so that it does not flash empty. The truth
+// is the config on disk, which the desktop window changes too.
+let lastConfig: Config | null = null;
+let lastSubscriptions: Record<string, string> = {};
 
-const patchLocalConfig = (key: string, data: any) => {
-  const config = JSON.parse(window.localStorage.getItem("decky-clash-config") || "{}");
-  config[key] = data;
-  window.localStorage.setItem("decky-clash-config", JSON.stringify(config));
-}
+const openPage = (page: string) => {
+  Router.CloseSideMenus();
+  Navigation.Navigate(`/decky-clash/${page}`);
+};
+
+const toast = (title: string, body: string) =>
+  toaster.toast({ title, body, icon: <DeckyClashIcon /> });
+
+const formatSpeed = (value: number) => {
+  const units = [t(L.UNIT_B), t(L.UNIT_KB), t(L.UNIT_MB)];
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index++;
+  }
+  return `${value.toFixed(index === 0 || value >= 100 ? 0 : 1)} ${units[index]}`;
+};
 
 const Content: FC<{}> = ({ }) => {
-  const localConfig: Config = JSON.parse(window.localStorage.getItem("decky-clash-config") || "{}");
-  const localSubscriptions: Record<string, string> = JSON.parse(window.localStorage.getItem("decky-clash-subscriptions") || "{}");
-  const localDashboards: string[] = JSON.parse(window.localStorage.getItem("decky-clash-dashboards") || "[]");
-  const localIP = window.localStorage.getItem("decky-clash-ip") || "";
-
-  const parseSubOptions = (subs: Record<string, string>) => {
-    let items: DropdownOption[] = [];
-    for (const key in subs) {
-      items.push({
-        label: key,
-        data: key,
-      });
-    }
-    return items;
-  };
-
-  const parseDashboardOptions = (boards: string[]) => {
-    const items: DropdownOption[] = [];
-    for (const idx in boards) {
-      items.push({
-        label: boards[idx],
-        data: boards[idx],
-      });
-    }
-    return items;
-  };
-
-  const [installGuide, setInstallGuide] = useState(false);
-  const [pluginVersion, setPluginVersion] = useState("");
-  const [coreVersion, setCoreVersion] = useState("");
-  const [clashState, setClashState] = useState(localConfig.status);
-  const [subOptions, setSubOptions] = useState<DropdownOption[]>(parseSubOptions(localSubscriptions));
-  const [currentSub, setCurrentSub] = useState<string | null>(localConfig.current);
-  const [clashStateTips, setClashStateTips] = useState(
-    localConfig.status ?
-      t(L.ENABLE_CLASH_IS_RUNNING) :
-      (currentSub === null ? t(L.ENABLE_CLASH_NO_SUB) : t(L.ENABLE_CLASH_DESC))
-  );
-  const [overrideDNS, setOverrideDNS] = useState(localConfig.override_dns);
-  const [enhancedMode, setEnhancedMode] = useState<EnhancedMode>(localConfig.enhanced_mode);
-  const [autostart, setAutostart] = useState(localConfig.autostart);
-  const [skipSteamDownload, setSkipSteamDownload] = useState(localConfig.skip_steam_download);
-  const [language, setLanguageState] = useState<string>(localizationManager.getStored());
-  const [currentDashboard, setCurrentDashboard] = useState<string | null>(localConfig.dashboard);
-  const [dashboardOptions, setDashboardOption] = useState<DropdownOption[]>(parseDashboardOptions(localDashboards));
-  const [allowRemoteAccess, setAllowRemoteAccess] = useState(localConfig.allow_remote_access);
-  const [controllerPort, setControllerPort] = useState(localConfig.controller_port);
-  const [secret, setSecret] = useState<string>(localConfig.secret);
-  const [initialized, setInitialized] = useState(false);
-  const [qrPageUrl, setQRPageUrl] = useState<string>();
-  const [currentIP, setCurrentIP] = useState<string>(localIP);
-  const [clashMode, setClashMode] = useState<ClashMode | null>(null);
+  const [config, setConfig] = useState<Config | null>(lastConfig);
+  const [subscriptions, setSubscriptions] = useState(lastSubscriptions);
+  const [nodes, setNodes] = useState<DropdownOption[]>([]);
+  const [node, setNode] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const [traffic, setTraffic] = useState<Traffic | null>(null);
-  const [memory, setMemory] = useState<Memory | null>(null);
-  const [nodeOptions, setNodeOptions] = useState<DropdownOption[]>([]);
-  const [currentNode, setCurrentNode] = useState<string | null>(null);
-  const [updatingSub, setUpdatingSub] = useState(false);
 
-  const refreshVersions = async () => {
-    const _coreVersion = await backend.getVersion(ResourceType.CORE);
-    const _pluginVersion = await backend.getVersion(ResourceType.PLUGIN);
-    setCoreVersion(_coreVersion);
-    setPluginVersion(_pluginVersion);
-    return [_coreVersion];
-  };
-
-  useEffect(() => {
-    refreshVersions().then(([_coreVersion]) => {
-      if (_coreVersion === "")
-        setInstallGuide(true);
-    });
-  }, []);
-
-  const applySubscriptions = (subs: Record<string, string>, save: boolean = true) => {
-    subscriptions = subs;
-    if (save)
-      window.localStorage.setItem("decky-clash-subscriptions", JSON.stringify(subs));
-    setSubOptions(parseSubOptions(subs));
-  }
-  const fetchSubscriptions = async () => {
-    const subs = await backend.getSubscriptionList();
-    console.log(subs);
-    applySubscriptions(subs);
-  };
-
-  const fetchNodes = async () => {
-    try {
-      const { members, current } = await backend.getNodes();
-      setNodeOptions(
-        members.map((name) => ({
-          label: name === "GEEKCOM-AUTO" ? t(L.NODE_AUTO) : name,
-          data: name,
-        }))
-      );
-      setCurrentNode(current);
-    } catch (e) {
-      console.log("fetchNodes failed", e);
-    }
-  };
-
-  const updateCurrentSubscription = async () => {
-    if (!currentSub || updatingSub) return;
-    setUpdatingSub(true);
-    try {
-      const [ok, error] = await backend.updateSubscription(currentSub);
-      toaster.toast({
-        title: ok ? t(L.UPDATE_SUBSCRIPTION_DONE) : t(L.UPDATE_SUBSCRIPTION_FAILED),
-        body: ok ? currentSub : error,
-        icon: <DeckyClashIcon />,
-      });
-      if (ok) fetchNodes();
-    } finally {
-      setUpdatingSub(false);
-    }
-  };
-
-  const applyDashboards = (boards: string[], save: boolean = true) => {
-    if (save)
-      window.localStorage.setItem("decky-clash-dashboards", JSON.stringify(boards));
-    setDashboardOption(parseDashboardOptions(boards));
-  };
-  const fetchDashboards = async () => {
-    const boards = await backend.getDashboardList();
-    console.log(boards);
-    applyDashboards(boards);
-  };
-
-  // batch applying config
-  const applyConfig = (config: Config, save: boolean = true) => {
-    if (save) {
-      window.localStorage.setItem("decky-clash-config", JSON.stringify(config));
-    }
-    setClashStateTips(
-      config.status ?
-        t(L.ENABLE_CLASH_IS_RUNNING) :
-        (currentSub === null ? t(L.ENABLE_CLASH_NO_SUB) : t(L.ENABLE_CLASH_DESC))
-    );
-    setClashState(config.status);
-    setCurrentSub(config.current);
-    setSecret(config.secret);
-    setOverrideDNS(config.override_dns);
-    setEnhancedMode(config.enhanced_mode);
-    setAllowRemoteAccess(config.allow_remote_access);
-    setAutostart(config.autostart);
-    setSkipSteamDownload(config.skip_steam_download);
-    setCurrentDashboard(config.dashboard);
-    setControllerPort(config.controller_port);
-  }
-
-  const fetchConfig = async () => {
-    setInitialized(false);
-    const config = await backend.getConfig();
-    console.log(config);
-    applyConfig(config);
-    setInitialized(true);
-  };
-
-  const fetchIP = async () => {
-    const ip = await backend.getIP();
-    console.log(ip);
-    setCurrentIP(ip);
-    window.localStorage.setItem("decky-clash-ip", ip);
-  };
-
-  const fetchClashMode = async () => {
-    try {
-      const mode = await getClashMode(controllerPort, secret);
-      console.log(mode);
-      setClashMode(mode);
-    } catch (e) {
-      console.error(e);
-      setClashMode(null);
-    }
-  };
-
-  const formatBytes = (value: number) => {
-    const units = ["B", "KB", "MB", "GB"];
-    let scaled = value;
-    let index = 0;
-    while (scaled >= 1024 && index < units.length - 1) {
-      scaled /= 1024;
-      index++;
-    }
-    return `${scaled.toFixed(index === 0 || scaled >= 100 ? 0 : 1)} ${units[index]}`;
-  };
-
-  const fetchAllConfig = async () => {
-    await Promise.all([
-      fetchConfig(),
-      fetchSubscriptions(),
-      fetchDashboards(),
-      fetchIP(),
+  const refresh = async () => {
+    const [newConfig, subs, servers] = await Promise.all([
+      backend.getConfig(), backend.getSubscriptionList(), backend.getNodes(),
     ]);
-  }
+    lastConfig = newConfig;
+    lastSubscriptions = subs;
+    setConfig(newConfig);
+    setSubscriptions(subs);
+    setNodes(servers.members.map((name) => ({
+      label: name === "GEEKCOM-AUTO" ? t(L.NODE_AUTO) : name,
+      data: name,
+    })));
+    setNode(servers.current);
+  };
 
-  // Обновляем список нод при смене подписки и при вкл/выкл VPN (до включения —
-  // имена из конфига, после — живой список с пингами).
-  useEffect(() => {
-    fetchNodes();
-  }, [currentSub, clashState]);
-
-  useEffect(() => {
-    if (currentIP && currentDashboard)
-      setQRPageUrl(`http://${currentIP}:${controllerPort}/ui/${currentDashboard}/?hostname=${currentIP}&port=${controllerPort}&secret=${secret}`)
-  },
-    [currentIP, currentDashboard, controllerPort, secret]
-  );
-
-  const getCurrentConfig = (): Config => {
-    return {
-      status: clashState,
-      current: currentSub,
-      secret: secret,
-      override_dns: overrideDNS,
-      enhanced_mode: enhancedMode,
-      allow_remote_access: allowRemoteAccess,
-      dashboard: currentDashboard,
-      controller_port: controllerPort,
-      autostart: autostart,
-      skip_steam_download: skipSteamDownload
-    };
-  }
-
-  useEffect(() => {
-    // actively save
-    if (initialized) {
-      window.localStorage.setItem("decky-clash-config", JSON.stringify(getCurrentConfig()));
+  // Every action ends with a fresh look at what really happened.
+  const run = async (action: () => Promise<unknown>) => {
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      await refresh().catch(console.error);
+      setBusy(false);
     }
-  }, [initialized, clashState, currentSub, overrideDNS, enhancedMode, allowRemoteAccess, currentDashboard])
-
-  useLayoutEffect(() => { fetchAllConfig(); }, []);
+  };
 
   useEffect(() => {
-    if (clashState)
-      fetchClashMode();
-    else
-      setClashMode(null);
-  }, [clashState]);
-
-  useEffect(() => {
-    if (!clashState) {
-      setTraffic(null);
-      setMemory(null);
-      return;
-    }
-
-    const trafficController = new AbortController();
-    const memoryController = new AbortController();
-    streamTraffic(controllerPort, secret, trafficController.signal, setTraffic).catch((e) => {
-      if (!trafficController.signal.aborted)
-        console.error(e);
-    });
-    streamMemory(controllerPort, secret, memoryController.signal, setMemory).catch((e) => {
-      if (!memoryController.signal.aborted)
-        console.error(e);
-    });
-
+    refresh().catch(console.error);
+    const onExit = () => { refresh().catch(console.error); };
+    addEventListener("core_exit", onExit);
+    addEventListener("sub_update", onExit);
     return () => {
-      trafficController.abort();
-      memoryController.abort();
-    };
-  }, [clashState, controllerPort, secret]);
-
-  useEffect(() => {
-    // core exit callback
-    const callback = (code: number) => {
-      setClashState(false);
-      if (code != 0)
-        setClashStateTips(
-          t(L.ENABLE_CLASH_CRASH) + " Code " + code
-        );
-      else
-        setClashStateTips(t(L.ENABLE_CLASH_DESC));
-    }
-    addEventListener("core_exit", callback);
-    return () => {
-      removeEventListener("core_exit", callback);
+      removeEventListener("core_exit", onExit);
+      removeEventListener("sub_update", onExit);
     };
   }, []);
 
+  const running = config?.status ?? false;
+  const port = config?.controller_port;
+  const secret = config?.secret;
   useEffect(() => {
-    if (currentSub === null && clashStateTips != t(L.ENABLE_CLASH_NO_SUB)) {
-      setClashStateTips(t(L.ENABLE_CLASH_NO_SUB));
-    }
-    if (!clashState && clashStateTips != t(L.ENABLE_CLASH_DESC)) {
-      const timer = setTimeout(() => {
-        setClashStateTips(t(L.ENABLE_CLASH_DESC));
-      }, TIPS_TIMEOUT);
-      return () => clearTimeout(timer);
-    }
-    return;
-  }, [clashState, clashStateTips, currentSub]);
-
-  const languageOptions: DropdownOption[] = [
-    { label: t(L.LANGUAGE_AUTO), data: "auto" },
-    ...localizationManager.getLanguageOptions().map((o) => ({ label: o.label, data: o.key })),
-  ];
-
-  const enhancedModeOptions = [
-    { mode: EnhancedMode.RedirHost, label: "Redir Host" },
-    { mode: EnhancedMode.FakeIp, label: "Fake IP" },
-  ];
-
-  const enhancedModeNotchLabels: NotchLabel[] = enhancedModeOptions.map(
-    (opt, i) => {
-      return {
-        notchIndex: i,
-        label: opt.label,
-        value: i,
-      };
-    }
-  );
-
-  const convertEnhancedMode = (value: number) => {
-    return enhancedModeOptions[value].mode;
-  };
-
-  const convertEnhancedModeValue = (value: EnhancedMode) => {
-    return enhancedModeOptions.findIndex((opt) => opt.mode === value);
-  };
-
-  const restartClash = async () => {
-    if (!clashState)
+    setTraffic(null);
+    if (!running || !port || secret === undefined)
       return;
-    await backend.restartCore();
-  }
+    const controller = new AbortController();
+    streamTraffic(port, secret, controller.signal, setTraffic).catch((e) => {
+      if (!controller.signal.aborted)
+        console.error(e);
+    });
+    return () => controller.abort();
+  }, [running, port, secret]);
 
-  const killClash = async () => {
-    await backend.killCore();
-  }
+  if (!config)
+    return <PanelSection>{t(L.LOADING)}</PanelSection>;
 
-  useEffect(() => {
-    // auto reload with debounce
-    const timer = setTimeout(() => {
-      restartClash();
-    }, 1000);
-    setClashState((s) => {
-      if (!s)
-        clearTimeout(timer);
-      return s;
-    })
-    setInitialized((s) => {
-      if (!s)
-        clearTimeout(timer);
-      return s;
-    })
-    return () => clearTimeout(timer);
-  }, [overrideDNS, enhancedMode, allowRemoteAccess])
+  if (Object.keys(subscriptions).length === 0)
+    return (
+      <PanelSection>
+        <div style={{ margin: "4px 0 8px" }}>{t(L.NO_SUBSCRIPTIONS)}</div>
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => openPage("import")}>
+            {t(L.ADD_SUBSCRIPTION)}
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+    );
 
-  return (installGuide ?
-    <InstallationGuide
-      coreVersion={coreVersion}
-      refreshCallback={refreshVersions}
-      quitCallback={() => setInstallGuide(false)}
-    />
-    :
+  return (
     <FullWidthFieldScope>
-      <PanelSection title={t(L.SERVICE)}>
+      <PanelSection>
         <PanelSectionRow>
           <ToggleField
-            label={t(L.ENABLE_CLASH)}
-            description={clashStateTips}
-            checked={clashState}
-            disabled={currentSub === null && !clashState}
-            onChange={async (value: boolean) => {
-              setClashState(value);
-              setClashStateTips(
-                value ?
-                  t(L.LOADING) :
-                  (currentSub === null ? t(L.ENABLE_CLASH_NO_SUB) : t(L.ENABLE_CLASH_DESC))
-              );
-              const [success, error] = await backend.setCoreStatus(value);
-              if (!success) {
-                setClashState(false);
-                toaster.toast({
-                  title: t(L.ENABLE_CLASH_FAILED),
-                  body: error,
-                  icon: <DeckyClashIcon />,
-                });
-                setClashStateTips(
-                  t(L.ENABLE_CLASH_FAILED) + " Err: " + error
-                );
-              } else {
-                setClashStateTips(
-                  value ?
-                    t(L.ENABLE_CLASH_IS_RUNNING) :
-                    (currentSub === null ? t(L.ENABLE_CLASH_NO_SUB) : t(L.ENABLE_CLASH_DESC))
-                );
+            label="VPN"
+            description={error || (busy ? t(L.LOADING) :
+              running ? t(L.VPN_ON) : config.current ? t(L.VPN_OFF) : t(L.SELECT_SUBSCRIPTION))}
+            checked={running}
+            disabled={busy || (!config.current && !running)}
+            onChange={(value: boolean) => run(async () => {
+              setConfig({ ...config, status: value });
+              const [ok, message] = await backend.setCoreStatus(value);
+              if (!ok) {
+                toast(t(L.VPN_FAILED), message);
+                throw new Error(message);
               }
-              backend.getCoreStatus().then(setClashState);
-            }}
+            })}
           />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <RowField label={t(L.SUBSCRIPTION)}>
-            <Dropdown
-              strDefaultLabel={t(
-                L.SELECT_SUBSCRIPTION
-              )}
-              rgOptions={subOptions}
-              selectedOption={currentSub}
-              onMenuWillOpen={fetchSubscriptions}
-              onChange={async (x) => {
-                setCurrentSub(x.data);
-                patchLocalConfig("current", x.data);
-                const success = await backend.setCurrent(x.data);
-                if (!success)
-                  setCurrentSub(null);
-                else
-                  restartClash();
-              }}
-            />
-            <IconButton onClick={() => {
-              Router.CloseSideMenus();
-              Router.Navigate("/decky-clash/manage");
-            }}>
-              <FaPencilAlt />
-            </IconButton>
-          </RowField>
         </PanelSectionRow>
         <PanelSectionRow>
           <RowField label={t(L.NODE)}>
             <Dropdown
               strDefaultLabel={t(L.SELECT_NODE)}
-              rgOptions={nodeOptions}
-              selectedOption={currentNode}
-              onMenuWillOpen={fetchNodes}
-              disabled={currentSub === null}
-              onChange={async (x) => {
-                setCurrentNode(x.data);
-                await backend.setNode(x.data);
-              }}
+              rgOptions={nodes}
+              selectedOption={node}
+              disabled={busy || !config.current}
+              onChange={(x) => run(async () => {
+                setNode(x.data);
+                if (!await backend.setNode(x.data))
+                  throw new Error(t(L.NODE_FAILED));
+              })}
             />
           </RowField>
         </PanelSectionRow>
         <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            disabled={currentSub === null || updatingSub}
-            onClick={updateCurrentSubscription}
-          >
-            {updatingSub ? t(L.LOADING) : t(L.UPDATE_SUBSCRIPTION)}
-          </ButtonItem>
-        </PanelSectionRow>
-      </PanelSection>
-      {clashState && (
-        <PanelSection title={t(L.STATUS)}>
-          <PanelSectionRow>
-            <RowField label={t(L.DASHBOARD)}>
-              <Dropdown
-                strDefaultLabel={t(L.SELECT_DASHBOARD)}
-                rgOptions={dashboardOptions}
-                selectedOption={currentDashboard}
-                onMenuWillOpen={fetchDashboards}
-                onChange={(value) => {
-                  setCurrentDashboard(value.data);
-                  patchLocalConfig("dashboard", value.data);
-                  backend.setConfigValue("dashboard", value.data);
-                  if (clashState) {
-                    restartClash();
-                  }
-                }}
-              />
-              <IconButton
-                onClick={() => {
-                  let path = currentDashboard == "yacd" ? "" : "#/setup";
-                  Router.CloseSideMenus();
-                  Navigation.NavigateToExternalWeb(
-                    `http://127.0.0.1:${controllerPort}/ui/${currentDashboard}/${path}?hostname=127.0.0.1&port=${controllerPort}&secret=${secret}`
-                  );
-                }}
-                disabled={!clashState || !currentDashboard}>
-                <FaExternalLinkAlt />
-              </IconButton>
-            </RowField>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <Field label={t(L.UPLOAD)}>
-              <div style={{ textAlign: "right" }}>
-                {traffic ? `${formatBytes(traffic.up)}/s (${formatBytes(traffic.upTotal)})` : t(L.LOADING)}
-              </div>
-            </Field>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <Field label={t(L.DOWNLOAD)}>
-              <div style={{ textAlign: "right" }}>
-                {traffic ? `${formatBytes(traffic.down)}/s (${formatBytes(traffic.downTotal)})` : t(L.LOADING)}
-              </div>
-            </Field>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <Field label={t(L.MEMORY)}>
-              {memory ?
-                `${formatBytes(memory.inuse)}${memory.oslimit ? ` / ${formatBytes(memory.oslimit)}` : ''}` :
-                t(L.LOADING)}
-            </Field>
-          </PanelSectionRow>
-          <PanelSectionRow>
-            <DropdownItem
-              label={t(L.OUTBOUND_MODE)}
-              rgOptions={[
-                { label: t(L.RULE), data: "rule" as ClashMode },
-                { label: t(L.GLOBAL), data: "global" as ClashMode },
-                { label: t(L.DIRECT), data: "direct" as ClashMode },
-              ]}
-              selectedOption={clashMode}
-              onChange={async (value) => {
-                const previousMode = clashMode;
-                setClashMode(value.data);
-                // Запоминаем режим между off→on/рестартами: движок пишет его в
-                // running_config при старте (regen читает config "mode").
-                backend.setConfigValue("mode", value.data);
-                try {
-                  await patchClashMode(controllerPort, secret, value.data);
-                  getClashMode(controllerPort, secret).then(setClashMode);
-                } catch (e) {
-                  setClashMode(previousMode);
-                  toaster.toast({
-                    title: t(L.ENABLE_CLASH_FAILED),
-                    body: e instanceof Error ? e.message : String(e),
-                    icon: <DeckyClashIcon />,
-                  });
-                }
-              }}
-            />
-          </PanelSectionRow>
-        </PanelSection>
-      )}
-      <PanelSection title={t(L.SETTINGS)}>
-        <PanelSectionRow>
           <DropdownItem
-            label={t(L.LANGUAGE)}
-            rgOptions={languageOptions}
-            selectedOption={language}
-            onChange={async (v) => {
-              await localizationManager.setLanguage(v.data);
-              setLanguageState(v.data);
-            }}
+            layout="below"
+            label={t(L.OUTBOUND_MODE)}
+            description={{
+              rule: t(L.RULE_DESC), global: t(L.GLOBAL_DESC), direct: t(L.DIRECT_DESC),
+            }[config.mode]}
+            rgOptions={[
+              { label: t(L.RULE), data: "rule" },
+              { label: t(L.GLOBAL), data: "global" },
+              { label: t(L.DIRECT), data: "direct" },
+            ]}
+            selectedOption={config.mode}
+            disabled={busy}
+            onChange={(x) => run(async () => {
+              setConfig({ ...config, mode: x.data as ClashMode });
+              await backend.setConfigValue("mode", x.data);
+            })}
           />
         </PanelSectionRow>
         <PanelSectionRow>
-          <ToggleField
-            label={t(L.AUTOSTART)}
-            description={t(L.AUTOSTART_DESC)}
-            checked={autostart}
-            onChange={(value: boolean) => {
-              setAutostart(value);
-              backend.setConfigValue("autostart", value).then(() =>
-                backend.getConfigValue("autostart").then(setAutostart));
-            }}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label={t(L.ALLOW_REMOTE_ACCESS)}
-            description=
-            {(allowRemoteAccess && clashState && qrPageUrl) ? (
-              <div style={{ overflowWrap: "break-word" }}>
-                <QRCodeCanvas style={{
-                  display: "block",
-                  margin: "8px auto",
-                }} value={qrPageUrl} size={128} />
-                {qrPageUrl}
-              </div>
-            ) : t(L.ALLOW_REMOTE_ACCESS_DESC) }
-            checked={allowRemoteAccess}
-            onChange={(value: boolean) => {
-              setAllowRemoteAccess(value);
-              backend.setConfigValue("allow_remote_access", value).then(() =>
-                backend.getConfigValue("allow_remote_access").then(setAllowRemoteAccess));
-              fetchIP();
-            }}
-          />
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ToggleField
-            label={t(L.OVERRIDE_DNS)}
-            description={t(L.OVERRIDE_DNS_DESC)}
-            checked={overrideDNS}
-            onChange={(value: boolean) => {
-              setOverrideDNS(value);
-              backend.setConfigValue("override_dns", value).then(() =>
-                backend.getConfigValue("override_dns").then(setOverrideDNS));
-            }}
-          />
-        </PanelSectionRow>
-        {overrideDNS && (
-          <PanelSectionRow>
-            <SliderField
-              label={t(L.ENHANCED_MODE)}
-              value={convertEnhancedModeValue(enhancedMode)}
-              min={0}
-              max={enhancedModeNotchLabels.length - 1}
-              notchCount={enhancedModeNotchLabels.length}
-              notchLabels={enhancedModeNotchLabels}
-              notchTicksVisible={true}
-              step={1}
-              onChange={(value: number) => {
-                const _enhancedMode = convertEnhancedMode(value);
-                setEnhancedMode(_enhancedMode);
-                backend.setConfigValue("enhanced_mode", _enhancedMode.toString()).then(() =>
-                  backend.getConfigValue("enhanced_mode").then(setEnhancedMode));
-              }}
+          <RowField label={t(L.SUBSCRIPTION)}>
+            <Dropdown
+              strDefaultLabel={t(L.SELECT_SUBSCRIPTION)}
+              rgOptions={Object.keys(subscriptions).map((name) => ({ label: name, data: name }))}
+              selectedOption={config.current}
+              disabled={busy}
+              onChange={(x) => run(async () => {
+                setConfig({ ...config, current: x.data });
+                if (await backend.setCurrent(x.data) && running)
+                  await backend.restartCore();
+              })}
             />
+            <IconButton
+              disabled={busy || !config.current || subscriptions[config.current]?.startsWith("local://")}
+              onClick={() => run(async () => {
+                const [ok, message] = await backend.updateSubscription(config.current!);
+                toast(ok ? t(L.UPDATE_SUCCESS) : t(L.UPDATE_FAILURE), ok ? config.current! : message);
+              })}
+            >
+              <FaRedoAlt />
+            </IconButton>
+            <IconButton onClick={() => openPage("manage")}>
+              <FaPencilAlt />
+            </IconButton>
+          </RowField>
+        </PanelSectionRow>
+        {running && traffic && (
+          <PanelSectionRow>
+            <Field label={t(L.SPEED)}>
+              {`↓ ${formatSpeed(traffic.down)}  ↑ ${formatSpeed(traffic.up)}`}
+            </Field>
           </PanelSectionRow>
         )}
         <PanelSectionRow>
-          <ToggleField
-            label={t(L.SKIP_STEAM)}
-            description={t(L.SKIP_STEAM_DESC)}
-            checked={skipSteamDownload}
-            onChange={(value: boolean) => {
-              setSkipSteamDownload(value);
-              backend.setConfigValue("skip_steam_download", value).then(() =>
-                backend.getConfigValue("skip_steam_download").then(setSkipSteamDownload));
-            }}
-          />
-        </PanelSectionRow>
-      </PanelSection>
-      <PanelSection title={t(L.TOOLS)}>
-        <PanelSectionRow>
-          <ActionButtonItem
-            layout="below"
-            onClick={fetchAllConfig}
-          >
-            {t(L.RELOAD_CONFIG)}
-          </ActionButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ActionButtonItem
-            disabled={!clashState}
-            layout="below"
-            onClick={restartClash}
-          >
-            {t(L.RESTART_CORE)}
-          </ActionButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ActionButtonItem
-            layout="below"
-            onClick={killClash}
-          >
-            {t(L.KILL_CORE)}
-          </ActionButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            onClick={() => setInstallGuide(true)}
-          >
-            {t(L.INSTALLATION_GUIDE)}
-          </ButtonItem>
-        </PanelSectionRow>
-      </PanelSection>
-      <PanelSection title={t(L.VERSION)}>
-        <PanelSectionRow>
-          <Field label={t(L.PLUGIN)}>
-            {pluginVersion}
-          </Field>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <Field label="Mihomo">
-            {coreVersion}
-          </Field>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            onClick={() => {
-              Router.CloseSideMenus();
-              Router.Navigate("/decky-clash/upgrade");
-            }}
-          >
-            {t(L.UPGRADE_MANAGE)}
-          </ButtonItem>
-        </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem
-            layout="below"
-            onClick={() => {
-              Router.CloseSideMenus();
-              Router.Navigate("/decky-clash/about");
-            }}
-          >
-            {t(L.ABOUT_PLUGIN)}
+          <ButtonItem layout="below" onClick={() => openPage("settings")}>
+            {t(L.SETTINGS)}
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
@@ -752,13 +241,18 @@ const DeckyPluginRouter: FC = () => {
       pages={[
         {
           title: t(L.MANAGE),
-          content: <Manage Subscriptions={subscriptions} />,
+          content: <Manage Subscriptions={lastSubscriptions} />,
           route: "/decky-clash/manage",
         },
         {
           title: t(L.IMPORT),
           content: <Import />,
           route: "/decky-clash/import",
+        },
+        {
+          title: t(L.SETTINGS),
+          content: <Settings />,
+          route: "/decky-clash/settings",
         },
         {
           title: t(L.UPGRADE),
@@ -778,7 +272,6 @@ const DeckyPluginRouter: FC = () => {
 export default definePlugin(() => {
   localizationManager.init();
   routerHook.addRoute("/decky-clash", DeckyPluginRouter);
-  patchLocalConfig("status", false);
 
   addEventListener("core_exit", (code: number) => {
     if (code != 0) {
@@ -822,9 +315,8 @@ export default definePlugin(() => {
     content: <Content />,
     // The icon displayed in the plugin list
     icon: <DeckyClashIcon />,
-    // The function triggered when your plugin unloads
     onDismount() {
-      patchLocalConfig("status", false);
+      routerHook.removeRoute("/decky-clash");
     },
   };
 });

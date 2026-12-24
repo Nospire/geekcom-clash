@@ -12,6 +12,6 @@ export const BRAND = {
     tgGames: "https://t.me/geekcom_deck_games",   // канал «Steam Deck Games»
     tgNews: "https://t.me/geekcomdeck_news",       // канал новостей
     tgChat: "https://t.me/Geekcom_hub",            // чат Geekcom-HUB
-    github: "https://github.com/geekcom/geekcom-clash", // TODO: подставить реального владельца репо
+    github: "https://github.com/Nospire/geekcom-clash",
   },
 };

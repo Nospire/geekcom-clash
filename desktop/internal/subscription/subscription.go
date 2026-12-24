@@ -79,23 +79,66 @@ func hasRoutingRules(body []byte) bool {
 }
 
 func addFromURL(url string, existing map[string]string) (Result, error) {
+	body, filename, noRules, err := fetch(url)
+	if err != nil {
+		return Result{}, err
+	}
+	filename = strings.TrimSuffix(filename, ".yml")
+	filename = strings.TrimSuffix(filename, ".yaml")
+	if filename == "" {
+		filename = randThing()
+	}
+	filename = dedupName(existing, sanitizeFilename(filename))
+	if filename == "" {
+		return Result{}, fmt.Errorf("нет свободного имени")
+	}
+	if err := save(filename, body); err != nil {
+		return Result{}, err
+	}
+	return Result{Name: filename, URL: url, NoRules: noRules}, nil
+}
+
+// Update downloads the subscription again. A bad answer leaves the old file alone.
+func Update(name, url string) error {
+	body, _, _, err := fetch(url)
+	if err != nil {
+		return err
+	}
+	return save(name, body)
+}
+
+// save checks the config with mihomo before it takes the place of the old one.
+func save(name string, body []byte) error {
+	p := paths.SubPath(name)
+	tmp := p + ".new"
+	defer os.Remove(tmp)
+	if err := os.WriteFile(tmp, body, 0o644); err != nil {
+		return fmt.Errorf("io: %w", err)
+	}
+	if err := validate(tmp); err != nil {
+		return fmt.Errorf("конфиг невалиден: %w", err)
+	}
+	return os.Rename(tmp, p)
+}
+
+func fetch(url string) (body []byte, filename string, noRules bool, err error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
-		return Result{}, fmt.Errorf("bad url: %w", err)
+		return nil, "", false, fmt.Errorf("bad url: %w", err)
 	}
 	setSubHeaders(req)
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return Result{}, fmt.Errorf("download: %w", err)
+		return nil, "", false, fmt.Errorf("download: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return Result{}, fmt.Errorf("status %d", resp.StatusCode)
+		return nil, "", false, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err = io.ReadAll(resp.Body)
 	if err != nil {
-		return Result{}, fmt.Errorf("read: %w", err)
+		return nil, "", false, fmt.Errorf("read: %w", err)
 	}
 
 	// Некоторые провайдеры отдают НЕ clash-YAML, а base64-подписку v2ray (список
@@ -111,30 +154,9 @@ func addFromURL(url string, existing map[string]string) (Result, error) {
 			}
 		}
 	}
-
-	filename := filenameFromResp(resp, url)
-	filename = strings.TrimSuffix(filename, ".yml")
-	filename = strings.TrimSuffix(filename, ".yaml")
-	if filename == "" {
-		filename = randThing()
-	}
-	filename = dedupName(existing, sanitizeFilename(filename))
-	if filename == "" {
-		return Result{}, fmt.Errorf("нет свободного имени")
-	}
-
-	p := paths.SubPath(filename)
-	if err := os.WriteFile(p, body, 0o644); err != nil {
-		return Result{}, fmt.Errorf("io: %w", err)
-	}
-	if err := validate(p); err != nil {
-		os.Remove(p)
-		return Result{}, fmt.Errorf("конфиг невалиден: %w", err)
-	}
 	// Нет правил маршрутизации, если сконвертировали из голого списка нод ИЛИ в
 	// clash-конфиге провайдера нет ни одного правила (только финальный MATCH).
-	noRules := converted || !hasRoutingRules(body)
-	return Result{Name: filename, URL: url, NoRules: noRules}, nil
+	return body, filenameFromResp(resp, url), converted || !hasRoutingRules(body), nil
 }
 
 // validate — mihomo -t. Бинарь и resource-dir берём из env (плагин их знает).
@@ -157,9 +179,10 @@ func validate(configPath string) error {
 	}
 	out, err := exec.Command(bin, "-t", "-f", configPath, "-d", d).CombinedOutput()
 	if err != nil {
-		msg := strings.TrimSpace(lastLine(string(out)))
-		if msg == "" {
-			msg = strings.TrimSpace(string(out))
+		// The last line only says that the test failed, the reason is in the log before it.
+		msg := lastLine(string(out))
+		if m := coreError.FindAllStringSubmatch(string(out), -1); m != nil {
+			msg = m[len(m)-1][1]
 		}
 		if msg == "" {
 			msg = err.Error() // не оставляем сообщение пустым (напр. exec-ошибка)
@@ -223,6 +246,8 @@ func setSubHeaders(req *http.Request) {
 func userAgent() string {
 	return "mihomo clash.meta clash-verge/2.5.0 mihomo.party/v1.9.5 geekcom-clash"
 }
+
+var coreError = regexp.MustCompile(`level=error msg="(.*)"`)
 
 var unsafeFilename = regexp.MustCompile(`[^\w.\-+ а-яА-ЯёЁ]`)
 

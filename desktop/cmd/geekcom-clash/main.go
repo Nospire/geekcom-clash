@@ -1,10 +1,5 @@
-// geekcom-clash — единый Go-движок (nightly-каркас). Будущий моно-бинарь:
-// CLI-движок (regen/start/stop/подписки/ноды) + десктоп-GUI (Fyne) одним
-// бинарём. Плагин Decky шеллит сюда же → один источник истины, согласование.
-//
-// Сейчас реализовано: regen (генерация running_config из общего config.json)
-// + сервисные команды-заглушки. Это де-риск самого сложного куска — порт
-// generate_config на Go.
+// geekcom-clash is the engine behind the Decky plugin, the desktop window and the
+// service: subscriptions, core config, servers and the systemd unit.
 package main
 
 import (
@@ -13,6 +8,7 @@ import (
 	"fmt"
 	"os"
 
+	"geekcom-clash/internal/clashapi"
 	"geekcom-clash/internal/config"
 	"geekcom-clash/internal/engine"
 	"geekcom-clash/internal/paths"
@@ -20,6 +16,9 @@ import (
 	"geekcom-clash/internal/subscription"
 	"geekcom-clash/internal/webimport"
 )
+
+// version is set by the build.
+var version = "dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -40,6 +39,14 @@ func main() {
 		err = service.Restart()
 	case "install-unit":
 		err = service.InstallUnit()
+	case "update-sub":
+		err = cmdUpdateSub(os.Args[2:])
+	case "servers":
+		err = cmdServers()
+	case "apply-saved":
+		err = clashapi.ApplySaved()
+	case "sync-autostart":
+		err = service.SyncAutostart()
 	case "status":
 		if service.IsActive() {
 			fmt.Println("active")
@@ -59,7 +66,7 @@ func main() {
 	case "paths":
 		cmdPaths()
 	case "version", "-v", "--version":
-		fmt.Println("geekcom-clash engine (nightly)")
+		fmt.Println(version)
 	default:
 		usage()
 		os.Exit(2)
@@ -130,6 +137,37 @@ func cmdAddSub(args []string) error {
 	return nil
 }
 
+func cmdUpdateSub(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: geekcom-clash update-sub <name>")
+	}
+	c, err := config.Load()
+	if err != nil {
+		return err
+	}
+	address, ok := c.Subscriptions[args[0]]
+	if !ok {
+		return fmt.Errorf("no subscription %q", args[0])
+	}
+	return subscription.Update(args[0], address)
+}
+
+// cmdServers prints the servers and the choice: live from the core, or saved.
+func cmdServers() error {
+	var g clashapi.GroupInfo
+	err := fmt.Errorf("the core is off")
+	if service.IsActive() {
+		g, err = clashapi.New().Servers()
+	}
+	if err != nil {
+		if g, err = clashapi.SavedServers(); err != nil {
+			return err
+		}
+	}
+	printJSON(g)
+	return nil
+}
+
 func printJSON(v any) {
 	b, _ := json.Marshal(v)
 	fmt.Println(string(b))
@@ -143,5 +181,5 @@ func cmdPaths() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: geekcom-clash <regen|add-sub|start|stop|restart|status|install-unit|webimport|paths|version>")
+	fmt.Fprintln(os.Stderr, "usage: geekcom-clash <regen|add-sub|update-sub|servers|apply-saved|start|stop|restart|status|install-unit|sync-autostart|webimport|paths|version>")
 }

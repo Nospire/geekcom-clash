@@ -52,6 +52,9 @@ jobs:
           VERSION=nightly-${DATE}-${HASH:0:7}
           sed -i "s/{{DECKY_CLASH_VERSION}}/${VERSION}/g" package.json
 
+      - name: Test the backend
+        run: python3 -m unittest discover -s tests
+
       - name: Install package and build
         run: |
           pnpm install --no-frozen-lockfile
@@ -70,12 +73,23 @@ jobs:
       - name: Build desktop engine + GUI
         run: |
           cd desktop
+          go test ./...
           # Движок — чистый Go (статика, без glibc-зависимости)
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
-            -ldflags="-s -w" -o geekcom-clash ./cmd/geekcom-clash
+            -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o geekcom-clash ./cmd/geekcom-clash
           # GUI (Fyne) — нужен CGO + GL/X11; нативная сборка под linux/amd64
           CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -trimpath \
             -ldflags="-s -w" -o geekcom-clash-gui ./cmd/geekcom-clash-gui
+
+      - name: Get the core
+        run: |
+          curl -fsSL -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO}/mihomo-linux-amd64-${MIHOMO}.gz"
+          echo "${MIHOMO_SHA256}  mihomo.gz" | sha256sum -c
+          gzip -dc mihomo.gz > desktop/mihomo
+          chmod +x desktop/mihomo
+        env:
+          MIHOMO: v1.19.35
+          MIHOMO_SHA256: 1230ba33f77f9da3a79583a4ebaacf12c4fb61884a4e9f178e96ced3f685f72a
 
       - name: Collect files
         run: |
@@ -86,7 +100,7 @@ jobs:
           mkdir -p release/GeekcomClash/desktop
           # NIGHTLY-набор: Go-движок + Fyne-GUI + наш deploy-скрипт и ассеты
           cp desktop/deploy-desktop.sh desktop/49-geekcom-clash.rules desktop/logo.png release/GeekcomClash/desktop/
-          cp desktop/geekcom-clash desktop/geekcom-clash-gui release/GeekcomClash/desktop/
+          cp desktop/geekcom-clash desktop/geekcom-clash-gui desktop/mihomo release/GeekcomClash/desktop/
           chmod +x release/GeekcomClash/desktop/geekcom-clash release/GeekcomClash/desktop/geekcom-clash-gui release/GeekcomClash/desktop/deploy-desktop.sh
           cd release
           zip -r GeekcomClash.zip GeekcomClash

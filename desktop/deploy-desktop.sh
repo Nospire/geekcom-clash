@@ -34,20 +34,23 @@ asroot() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
 
 asuser mkdir -p "$APP_DIR" "$TARGET_HOME/.local/share/applications" "$TARGET_HOME/Desktop"
 
-# --- SHARED-CORE миграция: mihomo ОБЯЗАН лежать в APP_DIR. При обновлении через
-# плагин (Decky «Manage Upgrades») со старой раскладки, где mihomo был в plugin/bin,
-# сюда его никто не переносил → юнит (ExecStart=APP_DIR/mihomo) падал, VPN не стартовал.
-# Самолечение: если в APP_DIR нет — переносим из старого места. ---
-if [ ! -f "$BIN_MIHOMO" ]; then
-  for OLD in "$PLUGIN_DIR/bin/mihomo" "$SRC/mihomo" "$APP_DIR/bin/mihomo"; do
-    if [ -f "$OLD" ]; then
-      asuser cp -f "$OLD" "$BIN_MIHOMO" && asuser chmod +x "$BIN_MIHOMO"
-      echo "deploy-desktop: mihomo перенесён из $OLD → APP_DIR"
-      break
-    fi
-  done
-  [ -f "$BIN_MIHOMO" ] || echo "deploy-desktop: ВНИМАНИЕ — mihomo не найден; переустановите через install.sh"
-fi
+# --- The one core everybody runs. The release brings a tested one; plugin 2.0 kept
+# its updates in plugin/bin, where the service never saw them. Take whichever is
+# newer than the core in place, never an older one. ---
+ver() { "$1" -v 2>/dev/null | grep -oE 'v[0-9]+(\.[0-9]+)+' | head -1; }
+for NEW in "$SRC/mihomo" "$PLUGIN_DIR/bin/mihomo"; do
+  [ -f "$NEW" ] || continue
+  asroot chmod +x "$NEW"   # Decky unpacks without the executable bit
+  HAVE=$(ver "$BIN_MIHOMO" || true)
+  if [ "$(printf '%s\n%s\n' "$HAVE" "$(ver "$NEW")" | sort -V | tail -1)" != "$HAVE" ]; then
+    asuser cp -f "$NEW" "$BIN_MIHOMO.new"
+    asuser chmod +x "$BIN_MIHOMO.new"
+    asuser mv -f "$BIN_MIHOMO.new" "$BIN_MIHOMO"
+    echo "deploy-desktop: mihomo $(ver "$BIN_MIHOMO")"
+  fi
+  asroot rm -f "$NEW"
+done
+[ -f "$BIN_MIHOMO" ] || { echo "deploy-desktop: no mihomo in this build"; exit 1; }
 
 # --- чистка хлама эпохи TUI (v1.x): старый Bubble Tea TUI, ctl, python-shim ---
 asuser rm -rf "$APP_DIR/geekcom-clash-tui" "$APP_DIR/geekcom-clash-ctl" \
