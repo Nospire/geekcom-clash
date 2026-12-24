@@ -273,7 +273,6 @@ else
   echo "Installing $REPO_NAME ..."
 fi
 if prompt_continue $WITHOUT_PLUGIN; then
-  clean_layout
   if [ -z "${SPECIFIED_VERSION}" ]; then
     API_URL="${API_BASE_URL}/repos/${AUTHOR}/${REPO_NAME}/releases/latest"
     RELEASE=$(curl -s "$API_URL")
@@ -297,7 +296,8 @@ if prompt_continue $WITHOUT_PLUGIN; then
   DL_DEST="${TEMP_DIR}/${PACKAGE}.zip"
   fetch "${RELEASE_URL}" "${DL_DEST}"
   unzip -oq "${DL_DEST}" -d "${TEMP_DIR}"
-  $SUDO rm -rf "${PLUGIN_DIR}"
+  # Only now: a failed download must leave the old version working.
+  clean_layout
   $SUDO mv "${TEMP_DIR}/${PACKAGE}" "${PLUGIN_DIR}"
 fi
 
